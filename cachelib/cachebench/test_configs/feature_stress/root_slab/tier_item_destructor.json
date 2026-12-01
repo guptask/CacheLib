@@ -1,0 +1,69 @@
+// @nolint
+// Item destructors run once per item across demotion, promotion, deletes and
+// chained items. The destructor of an item in a slab image runs when the image
+// is promoted over a newer write, evicted by navy, or dropped at the end.
+{
+  "cache_config": {
+    "cacheSizeMB": 128,
+    "poolRebalanceIntervalSec": 0,
+    "moveOnSlabRelease": false,
+    "allocFactor": 2,
+    "numPools": 1,
+    "poolSizes": [
+      1.0
+    ],
+    "rootPrefixLen": 2,
+    "rootCount": 64,
+    "nvmCacheSizeMB": 1024,
+    "nvmCacheMetadataSizeMB": 8,
+    "navyRegionSizeMB": 16,
+    "enableRootSlabTier": true,
+    "rootHotnessHalfLifeSecs": 30,
+    "rootMinFreeSlabsPerPool": 1,
+    "rootMaxSlabsPerIteration": 2,
+    "rootSlabWorkerIntervalMs": 100,
+    "enableItemDestructorCheck": true
+  },
+  "test_config": {
+    "numOps": 1000000,
+    "numThreads": 16,
+    "numKeys": 100000,
+    "keySizeRange": [
+      8,
+      16
+    ],
+    "keySizeRangeProbability": [
+      1.0
+    ],
+    "valSizeRange": [
+      3000,
+      3200
+    ],
+    "valSizeRangeProbability": [
+      1.0
+    ],
+    "getRatio": 0.7,
+    "setRatio": 0.28,
+    "delRatio": 0.02,
+    "enableLookaside": true,
+    "chainedItemLengthRange": [
+      1,
+      2,
+      4
+    ],
+    "chainedItemLengthRangeProbability": [
+      0.8,
+      0.2
+    ],
+    "chainedItemValSizeRange": [
+      64,
+      512,
+      2048
+    ],
+    "chainedItemValSizeRangeProbability": [
+      0.6,
+      0.4
+    ],
+    "addChainedRatio": 0.05
+  }
+}

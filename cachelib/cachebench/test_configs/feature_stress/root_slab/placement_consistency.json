@@ -1,0 +1,65 @@
+// @nolint
+// Value consistency of lookups, sets and deletes with root placement, slab
+// release and moving items, all in RAM.
+{
+  "cache_config": {
+    "cacheSizeMB": 256,
+    "poolRebalanceIntervalSec": 1,
+    "moveOnSlabRelease": true,
+    "allocFactor": 2,
+    "numPools": 1,
+    "poolSizes": [
+      1.0
+    ],
+    "rootPrefixLen": 2,
+    "rootCount": 8,
+    "rebalanceStrategy": "random",
+    "rebalanceMinSlabs": 1
+  },
+  "test_config": {
+    "numOps": 3000000,
+    "numThreads": 32,
+    "numKeys": 200000,
+    "keySizeRange": [
+      8,
+      16
+    ],
+    "keySizeRangeProbability": [
+      1.0
+    ],
+    "valSizeRange": [
+      256,
+      1024,
+      4096,
+      8192
+    ],
+    "valSizeRangeProbability": [
+      0.2,
+      0.7,
+      0.1
+    ],
+    "getRatio": 0.8,
+    "setRatio": 0.1,
+    "delRatio": 0.02,
+    "chainedItemLengthRange": [
+      1,
+      2,
+      4
+    ],
+    "chainedItemLengthRangeProbability": [
+      0.8,
+      0.2
+    ],
+    "chainedItemValSizeRange": [
+      64,
+      512,
+      2048
+    ],
+    "chainedItemValSizeRangeProbability": [
+      0.6,
+      0.4
+    ],
+    "addChainedRatio": 0.05,
+    "checkConsistency": true
+  }
+}

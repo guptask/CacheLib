@@ -1,0 +1,48 @@
+// @nolint
+// The worker keeps several free slabs per pool and promotes up to four slabs per
+// pass, so most demotion and promotion happens off the request path.
+{
+  "cache_config": {
+    "cacheSizeMB": 128,
+    "poolRebalanceIntervalSec": 0,
+    "moveOnSlabRelease": false,
+    "allocFactor": 2,
+    "numPools": 1,
+    "poolSizes": [
+      1.0
+    ],
+    "rootPrefixLen": 2,
+    "rootCount": 64,
+    "nvmCacheSizeMB": 1024,
+    "nvmCacheMetadataSizeMB": 8,
+    "navyRegionSizeMB": 16,
+    "enableRootSlabTier": true,
+    "rootHotnessHalfLifeSecs": 30,
+    "rootMinFreeSlabsPerPool": 4,
+    "rootMaxSlabsPerIteration": 4,
+    "rootSlabWorkerIntervalMs": 50
+  },
+  "test_config": {
+    "numOps": 1000000,
+    "numThreads": 16,
+    "numKeys": 100000,
+    "keySizeRange": [
+      8,
+      16
+    ],
+    "keySizeRangeProbability": [
+      1.0
+    ],
+    "valSizeRange": [
+      3000,
+      3200
+    ],
+    "valSizeRangeProbability": [
+      1.0
+    ],
+    "getRatio": 0.8,
+    "setRatio": 0.2,
+    "delRatio": 0.0,
+    "enableLookaside": true
+  }
+}

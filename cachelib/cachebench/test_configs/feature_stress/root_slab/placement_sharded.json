@@ -1,0 +1,41 @@
+// @nolint
+// Items of a root share an MM container shard. With 64 roots on 16 shards an
+// eviction for a root searches about four roots' items instead of all 64, and
+// placement must still hold.
+{
+  "cache_config": {
+    "cacheSizeMB": 256,
+    "poolRebalanceIntervalSec": 0,
+    "moveOnSlabRelease": false,
+    "allocFactor": 2,
+    "numPools": 1,
+    "poolSizes": [
+      1.0
+    ],
+    "rootPrefixLen": 2,
+    "rootCount": 64,
+    "mmContainerShards": 16
+  },
+  "test_config": {
+    "numOps": 1000000,
+    "numThreads": 16,
+    "numKeys": 100000,
+    "keySizeRange": [
+      8,
+      16
+    ],
+    "keySizeRangeProbability": [
+      1.0
+    ],
+    "valSizeRange": [
+      3000,
+      3200
+    ],
+    "valSizeRangeProbability": [
+      1.0
+    ],
+    "getRatio": 0.3,
+    "setRatio": 0.65,
+    "delRatio": 0.05
+  }
+}

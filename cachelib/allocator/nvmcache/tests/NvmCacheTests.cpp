@@ -3524,6 +3524,159 @@ TEST_F(NvmCacheTest, AccessTimeMapSurvivesWarmRoll) {
   EXPECT_EQ(savedTime, *recoveredTime);
 }
 
+TEST_F(NvmCacheTest, RootSlabDemoteAndPromote) {
+  getConfig().enableRootSlabTier(RootSlabTierConfig{});
+  auto& nvm = makeCache();
+  const auto pid = poolId();
+
+  // two slabs of 20KB allocations fill the 8MB pool.
+  const uint64_t rootA = 1, rootB = 2, rootC = 3;
+  const uint32_t kItems = 150;
+  const uint32_t kSize = 15 * 1024;
+  auto fill = [&](uint64_t root, const std::string& prefix) {
+    for (uint32_t i = 0; i < kItems; i++) {
+      auto it = nvm.allocateWithRoot(pid, root, fmt::format("{}{}", prefix, i),
+                                     kSize);
+      ASSERT_NE(nullptr, it);
+      std::memset(it->getMemory(), static_cast<int>(root), kSize);
+      nvm.insertOrReplace(it);
+    }
+  };
+  fill(rootA, "a");
+  fill(rootB, "b");
+
+  // A is the coldest root, then B, then C.
+  bumpRootHotness(rootB, 300);
+  bumpRootHotness(rootC, 800);
+
+  // C needs a slab: the coldest root, A, is evicted to navy as a whole.
+  {
+    auto it = nvm.allocateWithRoot(pid, rootC, "c0", kSize);
+    ASSERT_NE(nullptr, it);
+    nvm.insertOrReplace(it);
+  }
+  auto stats = nvm.getRootSlabTierStats();
+  EXPECT_EQ(1u, stats.slabsDemoted);
+  EXPECT_EQ(kItems, stats.itemsDemoted);
+  EXPECT_EQ(1u, stats.imagesInNvm);
+  for (uint32_t i = 0; i < kItems; i++) {
+    EXPECT_EQ(nullptr, nvm.findFast(fmt::format("a{}", i)));
+  }
+  EXPECT_NE(nullptr, nvm.findFast("b0"));
+
+  // A turns hot and one of its keys is read: its slab comes back and the now
+  // coldest root, B, makes room.
+  bumpRootHotness(rootA, 600);
+  auto hdl = nvm.findWithRoot("a7", rootA);
+  ASSERT_NE(nullptr, hdl);
+  EXPECT_EQ(static_cast<char>(rootA), *static_cast<const char*>(hdl->getMemory()));
+  hdl.reset();
+
+  stats = nvm.getRootSlabTierStats();
+  EXPECT_EQ(1u, stats.slabsPromoted);
+  EXPECT_EQ(2u, stats.slabsDemoted);
+  EXPECT_EQ(kItems, stats.itemsPromoted);
+  for (uint32_t i = 0; i < kItems; i++) {
+    EXPECT_NE(nullptr, nvm.findFast(fmt::format("a{}", i)));
+  }
+  EXPECT_EQ(nullptr, nvm.findFast("b0"));
+}
+
+TEST_F(NvmCacheTest, RootSlabStaleCopiesAreNotPromoted) {
+  getConfig().enableRootSlabTier(RootSlabTierConfig{});
+  auto& nvm = makeCache();
+  const auto pid = poolId();
+
+  const uint64_t rootA = 1, rootB = 2, rootC = 3;
+  const uint32_t kItems = 150;
+  const uint32_t kSize = 15 * 1024;
+  auto fill = [&](uint64_t root, const std::string& prefix, char value) {
+    for (uint32_t i = 0; i < kItems; i++) {
+      auto it = nvm.allocateWithRoot(pid, root, fmt::format("{}{}", prefix, i),
+                                     kSize);
+      ASSERT_NE(nullptr, it);
+      std::memset(it->getMemory(), value, kSize);
+      nvm.insertOrReplace(it);
+    }
+  };
+  fill(rootA, "a", 'o');
+  fill(rootB, "b", 'b');
+  bumpRootHotness(rootB, 300);
+  bumpRootHotness(rootC, 800);
+
+  // C pushes the coldest root, A, to navy.
+  {
+    auto it = nvm.allocateWithRoot(pid, rootC, "c0", kSize);
+    ASSERT_NE(nullptr, it);
+    nvm.insertOrReplace(it);
+  }
+  ASSERT_EQ(1u, nvm.getRootSlabTierStats().imagesInNvm);
+
+  // A turns hot, rewrites one key and removes another while its slab is in
+  // navy. B gives up a slab for the new item.
+  bumpRootHotness(rootA, 600);
+  {
+    auto it = nvm.allocateWithRoot(pid, rootA, "a3", kSize);
+    ASSERT_NE(nullptr, it);
+    std::memset(it->getMemory(), 'n', kSize);
+    nvm.insertOrReplace(it);
+  }
+  nvm.removeWithRoot("a5", rootA);
+
+  // the slab image of A comes back without the two stale copies.
+  EXPECT_EQ(kItems - 2, nvm.promoteRoot(rootA));
+  auto stats = nvm.getRootSlabTierStats();
+  EXPECT_EQ(2u, stats.itemsSuperseded);
+  // only the image of B, demoted for the new item of A, is left
+  EXPECT_EQ(1u, stats.imagesInNvm);
+
+  auto rewritten = nvm.findFast("a3");
+  ASSERT_NE(nullptr, rewritten);
+  EXPECT_EQ('n', *static_cast<const char*>(rewritten->getMemory()));
+  EXPECT_EQ(nullptr, nvm.findFast("a5"));
+  auto promoted = nvm.findFast("a7");
+  ASSERT_NE(nullptr, promoted);
+  EXPECT_EQ('o', *static_cast<const char*>(promoted->getMemory()));
+}
+
+TEST_F(NvmCacheTest, RootSlabImagesDropWithTheirDestructors) {
+  std::atomic<size_t> destructed{0};
+  getConfig().setItemDestructor(
+      [&destructed](const DestructorData&) { destructed++; });
+  getConfig().enableRootSlabTier(RootSlabTierConfig{});
+  auto& nvm = makeCache();
+  const auto pid = poolId();
+
+  const uint64_t rootA = 1, rootB = 2, rootC = 3;
+  const uint32_t kItems = 150;
+  const uint32_t kSize = 15 * 1024;
+  for (auto [root, prefix] : {std::pair<uint64_t, const char*>{rootA, "a"},
+                              std::pair<uint64_t, const char*>{rootB, "b"}}) {
+    for (uint32_t i = 0; i < kItems; i++) {
+      auto it = nvm.allocateWithRoot(pid, root, fmt::format("{}{}", prefix, i),
+                                     kSize);
+      ASSERT_NE(nullptr, it);
+      nvm.insertOrReplace(it);
+    }
+  }
+  bumpRootHotness(rootB, 300);
+  bumpRootHotness(rootC, 800);
+  {
+    auto it = nvm.allocateWithRoot(pid, rootC, "c0", kSize);
+    ASSERT_NE(nullptr, it);
+    nvm.insertOrReplace(it);
+  }
+
+  // demoted items keep their destructor for later.
+  ASSERT_EQ(1u, nvm.getRootSlabTierStats().imagesInNvm);
+  EXPECT_EQ(0u, destructed.load());
+
+  EXPECT_EQ(1u, nvm.dropSlabImages());
+  EXPECT_EQ(kItems, destructed.load());
+  EXPECT_EQ(0u, nvm.getRootSlabTierStats().imagesInNvm);
+  EXPECT_EQ(0u, nvm.dropSlabImages());
+}
+
 } // namespace tests
 } // namespace cachelib
 } // namespace facebook

@@ -1,0 +1,49 @@
+// @nolint
+// Values read back are never stale when slabs go to navy and come back, with
+// sets and deletes. A key written or removed while its slab sits in navy must
+// not return with the old value when the slab is promoted.
+{
+  "cache_config": {
+    "cacheSizeMB": 128,
+    "poolRebalanceIntervalSec": 0,
+    "moveOnSlabRelease": false,
+    "allocFactor": 2,
+    "numPools": 1,
+    "poolSizes": [
+      1.0
+    ],
+    "rootPrefixLen": 2,
+    "rootCount": 64,
+    "nvmCacheSizeMB": 1024,
+    "nvmCacheMetadataSizeMB": 8,
+    "navyRegionSizeMB": 16,
+    "enableRootSlabTier": true,
+    "rootHotnessHalfLifeSecs": 30,
+    "rootMinFreeSlabsPerPool": 1,
+    "rootMaxSlabsPerIteration": 2,
+    "rootSlabWorkerIntervalMs": 100
+  },
+  "test_config": {
+    "numOps": 3000000,
+    "numThreads": 32,
+    "numKeys": 100000,
+    "keySizeRange": [
+      8,
+      16
+    ],
+    "keySizeRangeProbability": [
+      1.0
+    ],
+    "valSizeRange": [
+      3000,
+      3200
+    ],
+    "valSizeRangeProbability": [
+      1.0
+    ],
+    "getRatio": 0.8,
+    "setRatio": 0.18,
+    "delRatio": 0.02,
+    "checkConsistency": true
+  }
+}

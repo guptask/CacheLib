@@ -43,6 +43,7 @@
 #include "cachelib/allocator/NvmAdmissionPolicy.h"
 #include "cachelib/allocator/PoolOptimizeStrategy.h"
 #include "cachelib/allocator/RebalanceStrategy.h"
+#include "cachelib/allocator/RootSlabImage.h"
 #include "cachelib/allocator/Util.h"
 #include "cachelib/common/EventInterface.h"
 #include "cachelib/common/EventTracker.h"
@@ -336,6 +337,12 @@ class CacheAllocatorConfig {
       std::chrono::milliseconds interval,
       uint32_t slabsToReleasePerIteration);
 
+  // Track the hotness of root prefixes (see allocateWithRoot). Slabs of the
+  // coldest root are evicted to navy as a whole when a hotter root needs
+  // memory, and promoted back when one of the root's keys is read through
+  // findWithRoot or the root turns hot. Requires a navy cache.
+  CacheAllocatorConfig& enableRootSlabTier(RootSlabTierConfig config);
+
   // Enable pool size optimizer, which automatically adjust pool sizes as
   // traffic changes or new memory added.
   // For now we support different intervals between regular pools and compact
@@ -384,6 +391,13 @@ class CacheAllocatorConfig {
   // all items. Unless you're very familiar with caching, come talk to Cache
   // Library team before you start customizing this option.
   CacheAllocatorConfig& setEvictionSearchLimit(uint32_t limit);
+
+  // Search limit for an eviction on behalf of a root, see allocateWithRoot().
+  // Only items of that root can be evicted, so the search has to skip the items
+  // of other roots. The larger of this and the eviction search limit is used.
+  // 0 uses the eviction search limit alone. Roots are spread over the MM
+  // container shards (see setMMContainerShards), which keeps the search short.
+  CacheAllocatorConfig& setRootEvictionSearchLimit(uint32_t limit);
 
   // Set a predicate that is called for each eviction candidate. Return true to
   // allow eviction, false to skip the candidate. See the doc comment on
@@ -617,6 +631,9 @@ class CacheAllocatorConfig {
   // time interval to sleep between iterations of resizing the pools.
   std::chrono::milliseconds poolResizeInterval{std::chrono::seconds(0)};
 
+  // root slab tier: demote cold root slabs to navy and promote them back.
+  RootSlabTierConfig rootSlabTier;
+
   // number of slabs to be released per pool that is over the limit in each
   // iteration.
   unsigned int poolResizeSlabsPerIter{5};
@@ -716,6 +733,10 @@ class CacheAllocatorConfig {
   // the number of tries to search for an item to evict
   // 0 means it's infinite
   unsigned int evictionSearchTries{50};
+
+  // eviction search limit for an allocation of a root; see
+  // setRootEvictionSearchLimit()
+  unsigned int rootEvictionSearchTries{1024};
 
   // user defined predicate to filter eviction candidates
   EvictionPredicate evictionPredicate{};
@@ -1294,6 +1315,14 @@ CacheAllocatorConfig<T>& CacheAllocatorConfig<T>::enableBackgroundPromoter(
 }
 
 template <typename T>
+CacheAllocatorConfig<T>& CacheAllocatorConfig<T>::enableRootSlabTier(
+    RootSlabTierConfig config) {
+  config.enabled = true;
+  rootSlabTier = config;
+  return *this;
+}
+
+template <typename T>
 CacheAllocatorConfig<T>& CacheAllocatorConfig<T>::enablePoolResizing(
     std::shared_ptr<RebalanceStrategy> resizeStrategy,
     std::chrono::milliseconds interval,
@@ -1335,6 +1364,13 @@ template <typename T>
 CacheAllocatorConfig<T>& CacheAllocatorConfig<T>::setEvictionSearchLimit(
     uint32_t limit) {
   evictionSearchTries = limit;
+  return *this;
+}
+
+template <typename T>
+CacheAllocatorConfig<T>& CacheAllocatorConfig<T>::setRootEvictionSearchLimit(
+    uint32_t limit) {
+  rootEvictionSearchTries = limit;
   return *this;
 }
 
@@ -1598,6 +1634,8 @@ std::map<std::string, std::string> CacheAllocatorConfig<T>::serialize() const {
   configMap["reaperInterval"] = util::toString(reaperInterval);
   configMap["mmReconfigureInterval"] = util::toString(mmReconfigureInterval);
   configMap["evictionSearchTries"] = std::to_string(evictionSearchTries);
+  configMap["rootEvictionSearchTries"] =
+      std::to_string(rootEvictionSearchTries);
   configMap["evictionPredicate"] = evictionPredicate ? "set" : "empty";
   configMap["thresholdForConvertingToIOBuf"] =
       std::to_string(thresholdForConvertingToIOBuf);

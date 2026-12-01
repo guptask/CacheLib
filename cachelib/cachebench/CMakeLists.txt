@@ -117,6 +117,7 @@ if (BUILD_TESTS)
   add_source_test (util/tests/MemoryMonitorScriptTest.cpp)
   add_source_test (util/tests/NandWritesTest.cpp)
   add_source_test (cache/tests/TimeStampTickerTest.cpp)
+  add_source_test (util/tests/CacheConfigRootTest.cpp)
 
   # Verify that cachebench can run a sample workload
   add_test (
@@ -127,4 +128,35 @@ if (BUILD_TESTS)
       ${CMAKE_CURRENT_SOURCE_DIR}/test_configs/simple_test.json
   )
   set_tests_properties(cachebench-simple PROPERTIES TIMEOUT 300)
+
+  # Root prefix slab placement and the root slab tier on top of navy. Each
+  # config checks placement when the run ends, the tier ones also check that
+  # slabs went to navy and came back. `ctest -L root_slab` runs them all; with
+  # a Debug build the XDCHECKs of the allocator are on as well.
+  set (ROOT_SLAB_CONFIGS
+    placement
+    placement_chained
+    placement_slab_release
+    placement_consistency
+    placement_sharded
+    tier
+    tier_inline_only
+    tier_background
+    tier_multi_pool
+    tier_sharded
+    tier_consistency
+    tier_item_destructor
+    tier_image_failure
+  )
+  foreach (ROOT_SLAB_CONFIG ${ROOT_SLAB_CONFIGS})
+    add_test (
+      NAME cachebench-root-slab-${ROOT_SLAB_CONFIG}
+      COMMAND
+        $<TARGET_FILE:cachebench>
+        --json_test_config
+        ${CMAKE_CURRENT_SOURCE_DIR}/test_configs/feature_stress/root_slab/${ROOT_SLAB_CONFIG}.json
+    )
+    set_tests_properties(cachebench-root-slab-${ROOT_SLAB_CONFIG} PROPERTIES
+      TIMEOUT 1200 LABELS root_slab)
+  endforeach ()
 endif()

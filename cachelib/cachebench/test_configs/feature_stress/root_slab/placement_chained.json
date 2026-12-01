@@ -1,0 +1,58 @@
+// @nolint
+// Chained items stay in the slabs of the root of their parent. The end-of-run
+// check compares the slab root of every chained item with its parent's.
+{
+  "cache_config": {
+    "cacheSizeMB": 512,
+    "poolRebalanceIntervalSec": 0,
+    "moveOnSlabRelease": false,
+    "allocFactor": 2,
+    "numPools": 1,
+    "poolSizes": [
+      1.0
+    ],
+    "rootPrefixLen": 2,
+    "rootCount": 16
+  },
+  "test_config": {
+    "numOps": 1000000,
+    "numThreads": 16,
+    "numKeys": 100000,
+    "keySizeRange": [
+      8,
+      16
+    ],
+    "keySizeRangeProbability": [
+      1.0
+    ],
+    "valSizeRange": [
+      3000,
+      3200
+    ],
+    "valSizeRangeProbability": [
+      1.0
+    ],
+    "getRatio": 0.3,
+    "setRatio": 0.65,
+    "delRatio": 0.05,
+    "chainedItemLengthRange": [
+      1,
+      2,
+      4
+    ],
+    "chainedItemLengthRangeProbability": [
+      0.8,
+      0.2
+    ],
+    "chainedItemValSizeRange": [
+      64,
+      512,
+      2048
+    ],
+    "chainedItemValSizeRangeProbability": [
+      0.6,
+      0.4
+    ],
+    "addChainedRatio": 0.1
+  }
+}

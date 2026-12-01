@@ -1,0 +1,48 @@
+// @nolint
+// No background worker: slabs are demoted only when a hotter root fails to
+// allocate, and promoted only when a read of the root misses.
+{
+  "cache_config": {
+    "cacheSizeMB": 128,
+    "poolRebalanceIntervalSec": 0,
+    "moveOnSlabRelease": false,
+    "allocFactor": 2,
+    "numPools": 1,
+    "poolSizes": [
+      1.0
+    ],
+    "rootPrefixLen": 2,
+    "rootCount": 64,
+    "nvmCacheSizeMB": 1024,
+    "nvmCacheMetadataSizeMB": 8,
+    "navyRegionSizeMB": 16,
+    "enableRootSlabTier": true,
+    "rootHotnessHalfLifeSecs": 30,
+    "rootMinFreeSlabsPerPool": 1,
+    "rootMaxSlabsPerIteration": 2,
+    "rootSlabWorkerIntervalMs": 0
+  },
+  "test_config": {
+    "numOps": 1000000,
+    "numThreads": 16,
+    "numKeys": 100000,
+    "keySizeRange": [
+      8,
+      16
+    ],
+    "keySizeRangeProbability": [
+      1.0
+    ],
+    "valSizeRange": [
+      3000,
+      3200
+    ],
+    "valSizeRangeProbability": [
+      1.0
+    ],
+    "getRatio": 0.8,
+    "setRatio": 0.2,
+    "delRatio": 0.0,
+    "enableLookaside": true
+  }
+}
