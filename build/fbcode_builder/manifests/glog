@@ -17,7 +17,10 @@ builder = cmake
 # (cmake_minimum_required(VERSION 3.16) forces CMP0063=NEW, making
 # CMAKE_POLICY_DEFAULT_CMP0063=OLD ineffective). Applied unconditionally;
 # default-visibility symbols in a static archive are harmless for consumers
-# that don't need the shared_libs feature.
+# that don't need the shared_libs feature. It also drops glog's CMAKE_DEBUG_POSTFIX
+# so a Debug build installs libglog rather than libglogd: otherwise FindGlog
+# pairs a system libglog (optimized) with libglogd (debug), and the resulting
+# "optimized;...;debug;..." link item breaks fbthrift's bin/thrift under ninja.
 patchfile = glog_default_visibility.patch
 
 [dependencies]
