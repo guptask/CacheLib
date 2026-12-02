@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <array>
 #include <functional>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -266,33 +267,66 @@ class NvmCache {
   // Slab images. An image holds the items of one evicted slab as one Navy
   // object, see RootSlabImage.h.
 
-  // Serializes `item` and its chained items for an image record.
+  // Bytes a SlabImageWriter keeps in front of its records so that
+  // putSlabImage() can wrap the image in an NvmItem in place.
+  static size_t slabImageHeadroom() noexcept {
+    return sizeof(NvmItem) + NvmItem::estimateVariableSize(Blob{});
+  }
+
+  // Serializes `item` and its chained items as a record of `writer`.
   // @return false if the item can not be encoded or navy is disabled.
-  bool encodeForSlabImage(const Item& item, std::string& out);
+  bool appendToSlabImage(const Item& item, SlabImageWriter& writer);
 
-  // Stores `image`, built by SlabImageWriter, under `key`.
+  // Stores the image of `writer` under `key`. Navy inspects every value as an
+  // NvmItem, so the image is wrapped in one; with slabImageHeadroom() in front
+  // of the records the wrapping writes a header in place instead of copying
+  // the image. The writer's records are unchanged.
   // @return false if navy rejected it or is disabled.
-  bool putSlabImage(folly::StringPiece key,
-                    folly::StringPiece image,
-                    PoolId pid);
+  bool putSlabImage(folly::StringPiece key, SlabImageWriter& writer, PoolId pid);
 
-  // @return false if the image is not in navy.
-  bool getSlabImage(folly::StringPiece key, std::string& image);
+  // An image read from navy, without copying it out of navy's buffer.
+  struct SlabImageBuffer {
+    navy::Buffer buf;
+    // the records, inside buf
+    std::string_view data;
+  };
+
+  // @param notFound  if set, tells whether navy does not have the image,
+  //                  rather than failing the lookup for now
+  // @return false if the image could not be read
+  bool getSlabImage(folly::StringPiece key,
+                    SlabImageBuffer& image,
+                    bool* notFound = nullptr);
 
   void removeSlabImage(folly::StringPiece key);
 
-  // Rebuilds a DRAM item from an image record, in a slab of `rootHash`. The
-  // item is not inserted and is not nvm clean. Returns nullptr if it expired
-  // or can not be allocated.
-  WriteHandle createItemFromSlabImage(folly::StringPiece key,
-                                      folly::StringPiece payload,
-                                      uint64_t rootHash);
+  // Rebuilding DRAM items from image records takes two steps, so a promotion
+  // can secure the memory of a whole image before it removes the image from
+  // navy.
+  //
+  // Step 1: allocates the item of a record and its chained items, in slabs of
+  // `rootHash`. Nothing is copied and no callback runs, and the handle stays
+  // nascent, so dropping it frees the memory without a destructor.
+  // @param expired  set if the record expired; nullptr is returned then.
+  // @return nullptr if the record expired or memory can not be allocated.
+  WriteHandle allocateForSlabImage(folly::StringPiece key,
+                                   folly::StringPiece payload,
+                                   uint64_t rootHash,
+                                   bool& expired);
+
+  // Step 2: fills a handle of allocateForSlabImage() from the same record.
+  // The item is not nvm clean, since the image is gone once it is promoted,
+  // and no longer nascent, so the destructor runs if it is dropped.
+  // @return false if makeObjCb failed; the handle is then still nascent.
+  bool fillFromSlabImage(const WriteHandle& it, folly::StringPiece payload);
 
   // Runs the item destructor for every record of an image.
   void destroySlabImage(folly::StringPiece image, DestructorContext context);
 
-  // Called with the image key when navy evicts an image.
-  void setSlabImageDropCb(std::function<void(const std::string&)> cb) {
+  // Called with the image key when navy evicts an image. Returns whether the
+  // destructors of the image's records are to run here; false when the image
+  // is not indexed or a promotion claimed it, which then owns its records.
+  void setSlabImageDropCb(std::function<bool(const std::string&)> cb) {
     slabImageDropCb_ = std::move(cb);
   }
 
@@ -469,6 +503,16 @@ class NvmCache {
   bool hasTombStone(HashedKey hk);
 
   std::unique_ptr<NvmItem> makeNvmItem(const Item& item, uint8_t poolId);
+
+  // Serializes `item` as an NvmItem built in memory that `alloc(size)`
+  // returns, so the caller decides where it lives (makeNvmItem() a fresh
+  // allocation, appendToSlabImage() a record of the image) and nothing is
+  // copied twice.
+  // @return the NvmItem, or nullptr if the item can not be encoded or `alloc`
+  //         returned nullptr
+  // @throw  what the NvmItem constructor throws; `alloc` was called then
+  template <typename AllocFn>
+  NvmItem* buildNvmItem(const Item& item, uint8_t poolId, AllocFn&& alloc);
 
   // wrap an item into a blob for writing into navy.
   Blob makeBlob(const Item& it);
@@ -691,7 +735,7 @@ class NvmCache {
 
   std::unique_ptr<cachelib::navy::AbstractCache> navyCache_;
 
-  std::function<void(const std::string&)> slabImageDropCb_;
+  std::function<bool(const std::string&)> slabImageDropCb_;
 
   friend class tests::NvmCacheTest;
   FRIEND_TEST(CachelibAdminCoreTest, WorkingSetAnalysisLoggingTest);
@@ -986,52 +1030,86 @@ typename NvmCache<C>::WriteHandle NvmCache<C>::peek(folly::StringPiece key) {
 }
 
 template <typename C>
-bool NvmCache<C>::encodeForSlabImage(const Item& item, std::string& out) {
+bool NvmCache<C>::appendToSlabImage(const Item& item, SlabImageWriter& writer) {
   if (!isEnabled() || item.isChainedItem()) {
     return false;
   }
   const auto poolId =
       static_cast<uint8_t>(cache_.getAllocInfo((void*)(&item)).poolId);
-  auto nvmItem = makeNvmItem(item, poolId);
-  if (!nvmItem) {
-    return false;
+  const auto key = item.getKey();
+  // The NvmItem is built right in the record of the image, so the item's
+  // data is copied once, from DRAM into the image.
+  const auto mark = writer.mark();
+  try {
+    return buildNvmItem(item, poolId, [&](size_t size) {
+             return writer.addInPlace({key.data(), key.size()}, size);
+           }) != nullptr;
+  } catch (...) {
+    writer.rollback(mark);
+    throw;
   }
-  const auto iobuf = toIOBuf(std::move(nvmItem));
-  out.assign(reinterpret_cast<const char*>(iobuf.data()), iobuf.length());
-  return true;
 }
 
 template <typename C>
 bool NvmCache<C>::putSlabImage(folly::StringPiece key,
-                               folly::StringPiece image,
+                               SlabImageWriter& writer,
                                PoolId pid) {
   if (!isEnabled()) {
     return false;
   }
-  // wrapped in an NvmItem since navy inspects every value as one.
-  const Blob blob{static_cast<uint32_t>(image.size()), image};
+  const auto records = writer.data();
+  const Blob blob{static_cast<uint32_t>(records.size()),
+                  {records.data(), records.size()}};
+  const auto now = util::getCurrentTimeSec();
+  auto insert = [&](const void* begin, size_t size) {
+    const auto val =
+        folly::ByteRange{reinterpret_cast<const uint8_t*>(begin), size};
+    return navyCache_->insert(HashedKey{key}, makeBufferView(val),
+                              static_cast<uint8_t>(pid), 0, now) ==
+           navy::Status::Ok;
+  };
+
+  const auto headroom = slabImageHeadroom();
+  if (writer.headroom() >= headroom) {
+    // the NvmItem header goes right in front of the records, which already
+    // sit where its blob belongs, so nothing is copied
+    char* header = writer.buffer() + (writer.headroom() - headroom);
+    auto* nvmItem = ::new (header) NvmItem(pid, now, 0, blob);
+    XDCHECK_EQ(headroom + records.size(), nvmItem->totalSize());
+    return insert(header, nvmItem->totalSize());
+  }
+  // no headroom: wrap with a copy
   const size_t bufSize = NvmItem::estimateVariableSize(blob);
-  auto iobuf = toIOBuf(std::unique_ptr<NvmItem>(
-      new (bufSize) NvmItem(pid, util::getCurrentTimeSec(), 0, blob)));
-  const auto val = folly::ByteRange{iobuf.data(), iobuf.length()};
-  return navyCache_->insert(HashedKey{key}, makeBufferView(val),
-                            static_cast<uint8_t>(pid), 0,
-                            util::getCurrentTimeSec()) == navy::Status::Ok;
+  auto iobuf = toIOBuf(
+      std::unique_ptr<NvmItem>(new (bufSize) NvmItem(pid, now, 0, blob)));
+  return insert(iobuf.data(), iobuf.length());
 }
 
 template <typename C>
-bool NvmCache<C>::getSlabImage(folly::StringPiece key, std::string& image) {
+bool NvmCache<C>::getSlabImage(folly::StringPiece key,
+                               SlabImageBuffer& image,
+                               bool* notFound) {
+  if (notFound != nullptr) {
+    *notFound = false;
+  }
   if (!isEnabled()) {
     return false;
   }
-  navy::Buffer buf;
   uint32_t lastAccessTimeSecs = 0;
-  if (navyCache_->lookup(HashedKey{key}, buf, lastAccessTimeSecs) !=
-      navy::Status::Ok) {
+  const auto status =
+      navyCache_->lookup(HashedKey{key}, image.buf, lastAccessTimeSecs);
+  if (status != navy::Status::Ok) {
+    // only NotFound means navy no longer has it; Retry and others are
+    // transient, and the image is still there
+    if (notFound != nullptr) {
+      *notFound = status == navy::Status::NotFound;
+    }
     return false;
   }
-  const auto blob = reinterpret_cast<const NvmItem*>(buf.data())->getBlob(0);
-  image.assign(blob.data.data(), blob.data.size());
+  // a view into navy's buffer, not a copy
+  const auto blob =
+      reinterpret_cast<const NvmItem*>(image.buf.data())->getBlob(0);
+  image.data = std::string_view(blob.data.data(), blob.data.size());
   return true;
 }
 
@@ -1043,18 +1121,81 @@ void NvmCache<C>::removeSlabImage(folly::StringPiece key) {
 }
 
 template <typename C>
-typename NvmCache<C>::WriteHandle NvmCache<C>::createItemFromSlabImage(
-    folly::StringPiece key, folly::StringPiece payload, uint64_t rootHash) {
+typename NvmCache<C>::WriteHandle NvmCache<C>::allocateForSlabImage(
+    folly::StringPiece key,
+    folly::StringPiece payload,
+    uint64_t rootHash,
+    bool& expired) {
   const auto& nvmItem = *reinterpret_cast<const NvmItem*>(payload.data());
-  if (nvmItem.isExpired()) {
+  expired = nvmItem.isExpired();
+  if (expired) {
     return nullptr;
   }
-  auto it = createItem(key, nvmItem, rootHash);
-  if (it) {
-    // the image is gone once it is promoted, so no copy remains in navy.
-    it->unmarkNvmClean();
+  const size_t numBufs = nvmItem.getNumBlobs();
+  XDCHECK_GE(numBufs, 1u);
+
+  stats().numNvmAllocAttempts.inc();
+  auto it = CacheAPIWrapperForNvm<C>::allocateInternal(
+      cache_, nvmItem.poolId(), key, nvmItem.getBlob(0).origAllocSize,
+      nvmItem.getCreationTime(), nvmItem.getExpiryTime(), rootHash);
+  if (!it) {
+    return nullptr;
   }
+  // in reverse order, as createItem() does, so that the chained items iterate
+  // in the order of the blobs.
+  for (int i = static_cast<int>(numBufs) - 1; i >= 1; i--) {
+    stats().numNvmAllocAttempts.inc();
+    auto chainedIt =
+        cache_.allocateChainedItem(it, nvmItem.getBlob(i).origAllocSize);
+    if (!chainedIt) {
+      return nullptr;
+    }
+    XDCHECK(chainedIt->isChainedItem());
+    cache_.addChainedItem(it, std::move(chainedIt));
+  }
+  XDCHECK(it.isNascent());
   return it;
+}
+
+template <typename C>
+bool NvmCache<C>::fillFromSlabImage(const WriteHandle& it,
+                                    folly::StringPiece payload) {
+  XDCHECK(it);
+  const auto& nvmItem = *reinterpret_cast<const NvmItem*>(payload.data());
+  if (config_.makeObjCb) {
+    util::LatencyTracker tracker(stats().nvmMakeObjCbLatency_);
+    if (!config_.makeObjCb(
+            nvmItem, *it,
+            CacheAPIWrapperForNvm<C>::viewAsWritableChainedAllocsRange(cache_,
+                                                                       *it))) {
+      return false;
+    }
+  } else {
+    const auto pBlob = nvmItem.getBlob(0);
+    XDCHECK_LE(pBlob.data.size(), getStorageSizeInNvm(*it));
+    copyBlobData(it->getMemory(), pBlob.data.data(), pBlob.data.size());
+    size_t i = 1;
+    for (auto& chained :
+         CacheAPIWrapperForNvm<C>::viewAsWritableChainedAllocsRange(cache_,
+                                                                    *it)) {
+      XDCHECK_LT(i, nvmItem.getNumBlobs());
+      const auto cBlob = nvmItem.getBlob(i++);
+      XDCHECK_LE(cBlob.data.size(), getStorageSizeInNvm(chained));
+      copyBlobData(chained.getMemory(), cBlob.data.data(), cBlob.data.size());
+    }
+  }
+  if (isNvmItemLarge(it->getKey(), nvmItem)) {
+    it->markNvmLargeItem();
+  }
+  if (config_.decodeCb) {
+    config_.decodeCb(EncodeDecodeContext{
+        *it, CacheAPIWrapperForNvm<C>::viewAsChainedAllocsRange(cache_, *it)});
+  }
+  // The image is gone once it is promoted, so no copy remains in navy and the
+  // item is not nvm clean. From here the item holds the only copy, so its
+  // destructor must run even if it is never inserted.
+  it.unmarkNascent();
+  return true;
 }
 
 template <typename C>
@@ -1091,11 +1232,10 @@ void NvmCache<C>::evictCB(HashedKey hk,
                           navy::BufferView value,
                           navy::DestructorEvent event) {
   if (isSlabImageKey({hk.key().data(), hk.key().size()})) {
-    // Removed is our own cleanup after a promotion.
-    if (event != cachelib::navy::DestructorEvent::Removed) {
-      if (slabImageDropCb_) {
-        slabImageDropCb_(hk.key().toString());
-      }
+    // Removed is our own cleanup after a promotion or drop, which already
+    // took care of the records.
+    if (event != cachelib::navy::DestructorEvent::Removed &&
+        (!slabImageDropCb_ || slabImageDropCb_(hk.key().toString()))) {
       const auto& nvmItem = *reinterpret_cast<const NvmItem*>(value.data());
       destroySlabImage(nvmItem.getBlob(0).data,
                        DestructorContext::kEvictedFromNVM);
@@ -1350,6 +1490,27 @@ uint32_t NvmCache<C>::getStorageSizeInNvm(const Item& it) {
 template <typename C>
 std::unique_ptr<NvmItem> NvmCache<C>::makeNvmItem(const Item& item,
                                                   uint8_t poolId) {
+  void* mem = nullptr;
+  try {
+    // NvmItem's own operator new, so the unique_ptr's delete frees it
+    auto* nvmItem = buildNvmItem(item, poolId, [&mem](size_t size) {
+      mem = NvmItem::operator new(size, 0);
+      return mem;
+    });
+    return std::unique_ptr<NvmItem>(nvmItem);
+  } catch (...) {
+    if (mem != nullptr) {
+      NvmItem::operator delete(mem);
+    }
+    throw;
+  }
+}
+
+template <typename C>
+template <typename AllocFn>
+NvmItem* NvmCache<C>::buildNvmItem(const Item& item,
+                                   uint8_t poolId,
+                                   AllocFn&& alloc) {
   if (item.isChainedItem()) {
     throw std::invalid_argument(fmt::format(
         "Chained item can not be flushed separately {}", item.toString()));
@@ -1362,8 +1523,11 @@ std::unique_ptr<NvmItem> NvmCache<C>::makeNvmItem(const Item& item,
     return nullptr;
   }
 
+  // the blobs are views; bufferedBlobs keeps the data of makeBlobCb alive
+  // until it is copied into the NvmItem
+  std::vector<BufferedBlob> bufferedBlobs;
+  std::vector<Blob> blobs;
   if (config_.makeBlobCb) {
-    std::vector<BufferedBlob> bufferedBlobs;
     {
       util::LatencyTracker tracker(stats().nvmMakeBlobCbLatency_);
       bufferedBlobs = config_.makeBlobCb(item, chainedItemRange);
@@ -1371,40 +1535,34 @@ std::unique_ptr<NvmItem> NvmCache<C>::makeNvmItem(const Item& item,
     if (bufferedBlobs.empty()) {
       return nullptr;
     }
-    std::vector<Blob> blobs;
     blobs.reserve(bufferedBlobs.size());
     for (const auto& bufferedBlob : bufferedBlobs) {
       blobs.push_back(bufferedBlob.toBlob());
     }
-    const size_t bufSize = NvmItem::estimateVariableSize(blobs);
-    return blobs.size() == 1 ? std::unique_ptr<NvmItem>(new (bufSize) NvmItem(
-                                   poolId, item.getCreationTime(),
-                                   item.getExpiryTime(), blobs[0]))
-                             : std::unique_ptr<NvmItem>(new (bufSize) NvmItem(
-                                   poolId, item.getCreationTime(),
-                                   item.getExpiryTime(), blobs));
-
   } else {
+    // Support object cache without chained items only.
+    blobs.push_back(makeBlob(item));
     if (item.hasChainedItem()) {
-      std::vector<Blob> blobs;
-      blobs.push_back(makeBlob(item));
-
       for (auto& chainedItem : chainedItemRange) {
         blobs.push_back(makeBlob(chainedItem));
       }
-
-      const size_t bufSize = NvmItem::estimateVariableSize(blobs);
-      return std::unique_ptr<NvmItem>(new (bufSize) NvmItem(
-          poolId, item.getCreationTime(), item.getExpiryTime(), blobs));
-    } else {
-      Blob blob;
-      // Support object cache without chained items only.
-      blob = makeBlob(item);
-      const size_t bufSize = NvmItem::estimateVariableSize(blob);
-      return std::unique_ptr<NvmItem>(new (bufSize) NvmItem(
-          poolId, item.getCreationTime(), item.getExpiryTime(), blob));
     }
   }
+
+  const size_t size = sizeof(NvmItem) + NvmItem::estimateVariableSize(blobs);
+  void* mem = alloc(size);
+  if (mem == nullptr) {
+    return nullptr;
+  }
+  // global placement new: NvmItem's operator new takes the extra size only
+  auto* nvmItem =
+      blobs.size() == 1
+          ? ::new (mem) NvmItem(poolId, item.getCreationTime(),
+                                item.getExpiryTime(), blobs[0])
+          : ::new (mem) NvmItem(poolId, item.getCreationTime(),
+                                item.getExpiryTime(), blobs);
+  XDCHECK_EQ(size, nvmItem->totalSize());
+  return nvmItem;
 }
 
 template <typename C>

@@ -82,7 +82,11 @@ NvmItem::NvmItem(PoolId id,
     throw std::out_of_range(
         fmt::format("blob is too big. size {}", blob.data.size()));
   }
-  std::memcpy(getDataBegin(), blob.data.data(), blob.data.size());
+  // A blob that already sits where the data goes is not copied: the item is
+  // being built in place around it (see NvmCache::putSlabImage).
+  if (blob.data.data() != getDataBegin()) {
+    std::memcpy(getDataBegin(), blob.data.data(), blob.data.size());
+  }
   blobInfo.origAllocSize = blob.origAllocSize;
   blobInfo.endOffset = static_cast<uint32_t>(blob.data.size());
 }

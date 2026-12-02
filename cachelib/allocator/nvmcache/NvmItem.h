@@ -77,6 +77,8 @@ class FOLLY_PACK_ATTR NvmItem {
   //  instantiate a vector
   //
   // @throw std::out_of_range if the total size of blob exceeds 4GB.
+  // A blob whose data already sits where the item keeps it, right after the
+  // header, is not copied.
   NvmItem(PoolId id, uint32_t creationTime, uint32_t expTime, const Blob& blob);
 
   // A custom new that allocates NvmItem with extra
