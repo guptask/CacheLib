@@ -34,8 +34,12 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <condition_variable>
+#include <deque>
 #include <optional>
+#include <unordered_set>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 
 #pragma GCC diagnostic push
@@ -188,6 +192,19 @@ class RAMCacheComponent;
 // provide an AccessType::Hook and AccessType::Container with
 // find/insert/remove interface similar to a hash table.
 //
+// Slab releases running on this thread, of any cache instance. Allocations
+// made inside one, to move its items, do not wait for the root slab worker,
+// CacheAllocator::allocateForRootSlowPath().
+inline thread_local int tlSlabReleaseDepth = 0;
+
+// Set on the background root slab worker, which never waits for itself, see
+// CacheAllocator::allocateForRootSlowPath().
+inline thread_local bool tlIsRootSlabWorker = false;
+
+// Set while a whole image is promoted: its allocations do not wait for slabs,
+// the image stays in navy instead, see promoteClaimedImage().
+inline thread_local bool tlPromotingImage = false;
+
 template <typename CacheTrait>
 class CacheAllocator : public CacheBase {
  public:
@@ -496,10 +513,6 @@ class CacheAllocator : public CacheBase {
   // enabled.
   ReadHandle findWithRoot(Key key, uint64_t rootHash);
 
-  // remove() for a key of root `rootHash`. A copy of the key inside a slab
-  // image is skipped when the image is promoted, so it does not come back.
-  RemoveRes removeWithRoot(Key key, uint64_t rootHash);
-
   // Removes every slab image from navy and runs the item destructor of the
   // items in them, as for items removed from navy.
   // @return number of images dropped
@@ -520,9 +533,21 @@ class CacheAllocator : public CacheBase {
   // Brings the slabs of `rootHash` that sit in navy back into DRAM, into slabs
   // of the root.
   //
-  // @param maxSlabs  stop after this many slabs
+  // @param maxSlabs  stop after about this many slabs worth of images
   // @return number of items promoted
   size_t promoteRoot(uint64_t rootHash, size_t maxSlabs = SIZE_MAX);
+
+  // The read-miss promotion: brings back only the images of `rootHash` whose
+  // key filter may hold `key`, usually one, instead of all of the root's.
+  // If another thread is promoting such an image, waits up to missWaitMs for
+  // it to finish.
+  // @param waited  set if a promotion by another thread finished meanwhile,
+  //                so the key may be in DRAM even if nothing was promoted here
+  // @return number of items promoted by this call
+  size_t promoteRootForKey(uint64_t rootHash,
+                           folly::StringPiece key,
+                           bool& waited,
+                           WriteHandle* served = nullptr);
 
   RootSlabTierStats getRootSlabTierStats() const;
 
@@ -799,6 +824,10 @@ class CacheAllocator : public CacheBase {
   //              kNotFoundInRam if the key was not present in memory (doesn't
   //              check nvm)
   RemoveRes remove(Key key);
+
+  // remove() for a key of root `rootHash`. A copy of the key inside a slab
+  // image is skipped when the image is promoted, so it does not come back.
+  RemoveRes removeWithRoot(Key key, uint64_t rootHash);
 
   // remove the key that the iterator is pointing to. The element will
   // not be accessible upon success. However, the elemenet will not actually be
@@ -1748,8 +1777,6 @@ class CacheAllocator : public CacheBase {
   // Shard of the item within its (pool, class). Only valid when sharded.
   uint32_t getMMShardIndex(const Item& item) const noexcept;
 
-  // Shard that holds the items of a root. Only valid when sharded.
-  uint32_t getMMShardOfRoot(uint64_t rootHash) const noexcept;
 
   // Eviction search limit; with a root only that root's items qualify, which
   // takes a longer search.
@@ -2137,7 +2164,11 @@ class CacheAllocator : public CacheBase {
   //         and is now accessible to everyone. False if there was an error.
   //
   // @throw std::invalid_argument if the handle is already accessible or invalid
-  bool insertImpl(const WriteHandle& handle, AllocatorApiEvent event);
+  // @param fromSlabImage  the item was promoted from a root slab image. It has
+  //                       no copy in nvm, so it is not nvm clean.
+  bool insertImpl(const WriteHandle& handle,
+                  AllocatorApiEvent event,
+                  bool fromSlabImage = false);
 
   // Removes an item from the access container and MM container.
   //
@@ -2182,10 +2213,13 @@ class CacheAllocator : public CacheBase {
   // @return pair of [candidate, toRecycle]. Pair of null if reached the end of
   // the eviction queue or no suitable candidate found
   // within the configured number of attempts
+  // @param rootShard  shard of the root's items when sharded, see
+  //                   getMMShardOfRoot()
   std::pair<Item*, Item*> getNextCandidate(PoolId pid,
                                            ClassId cid,
                                            unsigned int& searchTries,
-                                           uint64_t rootHash = kNoRootHash);
+                                           uint64_t rootHash = kNoRootHash,
+                                           uint32_t rootShard = 0);
 
   using EvictionIterator = typename MMContainer::LockedIterator;
 
@@ -2403,8 +2437,45 @@ class CacheAllocator : public CacheBase {
 
  private:
   // Items evicted from one slab, on their way to a navy slab image.
+  // Items evicted from one slab, on their way to a navy slab image. A release
+  // that is given one evicts every item instead of moving it.
   struct SlabImageBuilder {
-    SlabImageWriter writer;
+    // An image of the slab, or one chunk of it, see
+    // RootSlabTierConfig::imageChunkBytes.
+    struct Chunk {
+      // headroom for the NvmItem header, so the image is not copied to be
+      // wrapped (see NvmCache::putSlabImage)
+      SlabImageWriter writer;
+      // hashes of the keys in the image, for its key filter
+      std::vector<uint64_t> keyHashes;
+    };
+
+    // @param collectItems  false to evict the items the usual way, without
+    //                      collecting an image
+    // @param bytesPerChunk start a new image once one holds this many bytes;
+    //                      0 for one image per slab
+    explicit SlabImageBuilder(bool collectItems = true,
+                              size_t bytesPerChunk = 0)
+        : chunkBytes(bytesPerChunk), collect(collectItems) {}
+
+    // the image the next record goes to
+    Chunk& current() {
+      if (chunks.empty() ||
+          (chunkBytes != 0 &&
+           chunks.back().writer.data().size() >= chunkBytes)) {
+        const size_t reserve = chunkBytes != 0
+                                   ? std::min<size_t>(chunkBytes + chunkBytes / 4,
+                                                      Slab::kSize)
+                                   : Slab::kSize;
+        chunks.push_back(
+            Chunk{SlabImageWriter(NvmCacheT::slabImageHeadroom(), reserve), {}});
+      }
+      return chunks.back();
+    }
+
+    std::vector<Chunk> chunks;
+    size_t chunkBytes{0};
+    bool collect{true};
   };
 
   // @param releaseContext  slab release context
@@ -2455,14 +2526,258 @@ class CacheAllocator : public CacheBase {
            nvmCache_->isEnabled();
   }
 
-  // demoteColdestRootSlab() for a failed allocation of `rootHash`. At most one
-  // thread per (pool, class) tries it at a time, and a failed try holds the
-  // others off for inlineDemoteIntervalMs, so the allocations that fail
-  // meanwhile go straight to eviction.
-  bool tryDemoteForAlloc(PoolId pid, ClassId cid, uint64_t rootHash);
+  // root of a key by the configured root extractor, kNoRootHash without one.
+  uint64_t rootOfKey(folly::StringPiece key) const {
+    return config_.rootExtractor ? config_.rootExtractor(key) : kNoRootHash;
+  }
 
-  // Background work of the root slab tier: keeps free slabs in each pool by
-  // demoting cold roots, and promotes hot roots that sit in navy.
+  // Whether the root took a slab of the class within slabHoldMs: it is not a
+  // victim for another root's slab or for a demotion then, so slabs do not go
+  // back and forth between roots that each need one.
+  bool rootSlabHeld(const AllocationClass::RootSlab& rs) const noexcept {
+    return AllocationClass::nowMs() <
+           rs.lastSlabAtMs + config_.rootSlabTier.slabHoldMs;
+  }
+
+  // root of the slab that holds the item, kNoRootHash if none.
+  uint64_t rootOfItem(const Item& item) const noexcept {
+    return allocator_->getRootHashOrNone(&item);
+  }
+
+  // A key of the root was written or removed, so a copy of it in a slab image
+  // of the root is stale and promotion must skip it.
+  //
+  // Writers call it after the write is visible: a demotion holds the root in
+  // rootNvmIndex_ before it collects any item, so either the write came first
+  // and the old item is not collected, or the call sees the hold. Removes also
+  // call it before the remove: a promotion inserts a copy and then checks for
+  // it, so either the check sees it or the remove sees the inserted copy.
+  void supersedeRootKey(uint64_t rootHash, folly::StringPiece key) {
+    if (rootHash != kNoRootHash && rootHotness_) {
+      rootNvmIndex_.supersede(rootHash, {key.data(), key.size()});
+    }
+  }
+
+  // remove(Key) for a key of `rootHash`.
+  RemoveRes removeKeyImpl(Key key, uint64_t rootHash);
+
+  // Promotes the given images of the root, see promoteRoot().
+  // @param lostClaims  if set, gets the keys of images another promotion
+  //                    claimed first
+  size_t promoteImages(uint64_t rootHash,
+                       std::vector<RootNvmIndex::Image> images,
+                       std::vector<std::string>* lostClaims = nullptr);
+
+  // Reads an image from navy and claims it, see RootNvmIndex::claim().
+  // @return false if navy no longer has it or another promotion claimed it
+  bool readAndClaimImage(const RootNvmIndex::Image& image,
+                         typename NvmCacheT::SlabImageBuffer& buffer);
+
+  // keys of an image whose records are already in DRAM, or were destroyed,
+  // through serveKeyFromJob(); promoting the image skips them
+  using ServedKeys = std::vector<std::string>;
+
+  // Promotes a claimed image as a whole. A root must be held, see
+  // RootNvmIndex::Hold. Releases the claim, or gives the image back to the
+  // index if there is not enough DRAM for all of it.
+  // @param keptInNavy  set if the image went back to navy for lack of DRAM
+  // @return items promoted
+  size_t promoteClaimedImage(uint64_t rootHash,
+                             const RootNvmIndex::Image& image,
+                             std::string_view data,
+                             const ServedKeys& servedKeys,
+                             bool& keptInNavy);
+
+  // The rest of a claimed image after a read miss took its key, waiting for
+  // the worker, for promoteRoot() or for a miss on another of its keys. The
+  // image stays claimed, and the root held, until it runs.
+  struct PendingPromotion {
+    uint64_t root{kNoRootHash};
+    RootNvmIndex::Image image;
+    typename NvmCacheT::SlabImageBuffer buffer;
+    ServedKeys servedKeys;
+    RootNvmIndex::Hold hold;
+  };
+
+  // The read-miss path of a claimed image: inserts the record of `key` alone
+  // and queues the rest, so a read costs one item, not a chunk of inserts. A
+  // root must be held.
+  // @return items promoted
+  size_t serveFromImage(uint64_t rootHash,
+                        RootNvmIndex::Image image,
+                        typename NvmCacheT::SlabImageBuffer buffer,
+                        std::string_view key,
+                        WriteHandle* out = nullptr);
+
+  // Inserts the record of `key` of a claimed image alone. A current record
+  // is consumed whenever the read is answered from it, so it goes into
+  // job.servedKeys: when it was allocated, even if a newer copy in DRAM wins,
+  // and when it could not be allocated, in which case it is evicted and its
+  // destructor runs, so that the miss the read reports holds.
+  // @param noMemory  set if the record could not be allocated
+  // @return 1 if the key is in DRAM from the record, 0 otherwise
+  // @param out       if set, gets the handle of the inserted item, so that a
+  //                  read returns it rather than look it up again
+  size_t serveKeyFromJob(PendingPromotion& job,
+                         std::string_view key,
+                         bool& noMemory,
+                         WriteHandle* out = nullptr);
+
+  // Queues the job, or promotes its image right away if the queue is full.
+  size_t queueOrRunPendingPromotion(PendingPromotion job);
+
+  // A claimed image found no DRAM: back off promotions of the root and keep
+  // the image in navy. With served keys, the image is written again without
+  // their records, which live in DRAM now.
+  void keepImageInNavy(uint64_t rootHash,
+                       RootNvmIndex::Image image,
+                       std::string_view data,
+                       const ServedKeys& servedKeys);
+
+  bool promoteBackedOff(uint64_t rootHash) const;
+  void backOffPromotion(uint64_t rootHash);
+
+  // @return false if the queue is full; the job is left untouched then
+  bool queuePendingPromotion(PendingPromotion& job);
+  // takes the queued job of the image, if any, to run it on this thread
+  std::optional<PendingPromotion> takePendingPromotion(
+      const std::string& imageKey);
+  size_t runPendingPromotion(PendingPromotion job);
+  // runs every queued job, or those of `root`; by the worker, promoteRoot(),
+  // dropSlabImages() and before shutdown
+  size_t runPendingPromotions(uint64_t root = kNoRootHash);
+
+  // The stale keys of a root as seen by one promotion. Refreshes its copy only
+  // when a key of the root was superseded since, see RootNvmIndex.
+  class StaleKeys {
+   public:
+    StaleKeys(const RootNvmIndex& idx, uint64_t root)
+        : idx_(idx), root_(root), seq_(idx.snapshotSuperseded(root, keys_)) {}
+
+    bool operator()(std::string_view key) {
+      if (idx_.supersedeSeq(root_) != seq_) {
+        seq_ = idx_.snapshotSuperseded(root_, keys_);
+      }
+      return keys_.count(SlabImageKeyFilter::hashKey(key)) != 0;
+    }
+
+   private:
+    const RootNvmIndex& idx_;
+    const uint64_t root_;
+    RootNvmIndex::KeyHashSet keys_;
+    uint64_t seq_;
+  };
+
+  // findToWrite() without the root of the key.
+  WriteHandle findToWriteNoRoot(Key key);
+
+  // Releases a slab of `root` back to the pool: as a navy slab image if
+  // `toNavy`, evicting its items otherwise. Only the background root slab
+  // worker calls it: a release waits for every item of the slab to be let go,
+  // which an allocating thread must never do, see slabRequestWaitMs.
+  // @return true if the slab was released
+  bool releaseRootSlab(PoolId pid,
+                       ClassId cid,
+                       uint64_t root,
+                       const Slab* slab,
+                       bool toNavy);
+
+  // MM container shard of the items of `rootHash` in (pid, cid): the root's
+  // slot in the class, folded into the shards. Roots get dense slots, so the
+  // shards hold the same number of roots, one each while there are no more
+  // roots than shards.
+  // @return nullopt if the root owns no slab of the class
+  std::optional<uint32_t> getMMShardOfRoot(PoolId pid,
+                                           ClassId cid,
+                                           uint64_t rootHash) const;
+
+  // What an allocation does when the allocator had no memory for it.
+  // `memory` is the result of the first try; returned as is if not null.
+  //
+  // The allocating thread only evicts, as without roots: items of the root
+  // that nobody holds, which never waits. If that finds nothing, typically
+  // because the root owns no slab of the class or all its items are in use,
+  // it asks the background root slab worker for a slab (requestSlabForRoot)
+  // and waits up to slabRequestWaitMs for it. The worker frees one if it has
+  // to, waiting for its items as long as that takes, and gives it to the
+  // root. The thread waits only if it can not be what the worker waits for:
+  // not on the worker itself, and not while this thread releases a slab.
+  void* allocateForRootSlowPath(PoolId pid,
+                                ClassId cid,
+                                uint32_t requiredSize,
+                                uint64_t rootHash,
+                                void* memory) {
+    if (memory != nullptr) {
+      return memory;
+    }
+    memory = findEviction(pid, cid, rootHash);
+    if (memory != nullptr || rootHash == kNoRootHash) {
+      return memory;
+    }
+    const bool mayWait =
+        !tlIsRootSlabWorker && tlSlabReleaseDepth == 0 && !tlPromotingImage;
+    if (requestSlabForRoot(pid, cid, rootHash, mayWait)) {
+      memory = allocator_->allocate(pid, requiredSize, rootHash);
+    }
+    return memory;
+  }
+
+  // Asks the background root slab worker for a slab of class `cid` for
+  // `rootHash`, starting the worker if it does not run yet. Requests for the
+  // same (pool, class, root) are merged.
+  // @param wait  wait up to slabRequestWaitMs for the request to be served
+  // @return true if the request was served within the wait: the root may
+  //         allocate now
+  bool requestSlabForRoot(PoolId pid,
+                          ClassId cid,
+                          uint64_t rootHash,
+                          bool wait);
+
+  // The root slab worker serves a request: gives `rootHash` a slab of class
+  // `cid`, like the pool rebalancer moves a slab between classes. A free slab
+  // of the pool goes to the root right away. Otherwise a slab is freed first,
+  // and then given to the root as the slab it carves from, so that no other
+  // root takes it:
+  //   1. with the root slab tier, the coldest root of the pool that is colder
+  //      than `rootHash` goes to navy, from the class or else from any class
+  //      of the pool;
+  //   2. without it, reclaimRootSlab() releases a slab of another root;
+  //   3. failing that, a root that owns slabs of the class gives up its own
+  //      emptiest one, for a root whose items are all in use or sit deep in a
+  //      shared MM container shard.
+  // @return true if the root has room in the class afterwards
+  bool grantSlabToRoot(PoolId pid, ClassId cid, uint64_t rootHash);
+
+  // starts the root slab worker; see requestSlabForRoot()
+  void startRootSlabWorker();
+
+  // Without the root slab tier, a root with nothing of its own to evict would
+  // never get memory once other roots own every slab. This releases a slab of
+  // another root back to the pool: of the coldest root colder than
+  // `rootHash` if hotness is tracked, otherwise of the root with the most
+  // slabs of the class, if it has more than `rootHash`. Its items are
+  // evicted.
+  // @return true if a slab was released
+  bool reclaimRootSlab(PoolId pid, ClassId cid, uint64_t rootHash);
+
+  // A pass of the background root slab worker: serves slab requests, promotes
+  // queued rests of images and, with a tier worker interval, keeps free slabs
+  // in each pool by demoting cold roots and promotes hot roots that sit in
+  // navy.
+  void runRootSlabWorker();
+
+  // Keeps minFreeSlabsPerPool free slabs in each pool, up to
+  // maxSlabsPerIteration freed per call: with the tier by demoting the
+  // coldest root, without it by reclaimLargestRootSlab(). Roots holding a new
+  // slab are spared.
+  void refillSlabReserve();
+
+  // Releases a slab of the root with the most slabs of any class of the pool,
+  // if it has at least two there and holds no new one.
+  // @return true if a slab was released
+  bool reclaimLargestRootSlab(PoolId pid);
+
+  // the tier's periodic promotions, part of runRootSlabWorker()
   void moveRootSlabs();
 
   // Coldest root with a slab in the pool and the class of one of its slabs.
@@ -3009,9 +3324,42 @@ class CacheAllocator : public CacheBase {
   // Root slab tier. rootHotness_ is only set when the tier is configured.
   std::unique_ptr<RootHotness> rootHotness_;
   RootNvmIndex rootNvmIndex_;
-  // next time in ms an inline demotion may start, per (pool, class)
-  static constexpr size_t kInlineDemoteClasses = 128;
-  std::unique_ptr<std::atomic<uint64_t>[]> inlineDemoteGate_;
+  // Slab requests of roots that found nothing to evict, served by the root
+  // slab worker, see requestSlabForRoot(). A request is identified by
+  // (pool, class, root); waiters of the same one share it.
+  struct SlabRequest {
+    PoolId pid{0};
+    ClassId cid{0};
+    uint64_t root{kNoRootHash};
+  };
+  struct SlabRequests {
+    std::mutex mutex;
+    // signalled whenever a request is served
+    std::condition_variable served;
+    std::deque<SlabRequest> queue;
+    // keys of the queued requests and of the one being served
+    std::unordered_set<std::string> pending;
+  };
+  static std::string slabRequestKey(PoolId pid, ClassId cid, uint64_t root) {
+    return fmt::format("{}:{}:{}", pid, cid, root);
+  }
+  SlabRequests slabRequests_;
+  // the worker is started by the first request; see requestSlabForRoot()
+  std::mutex rootSlabMoverStartMutex_;
+  std::atomic<RootSlabMover*> rootSlabMoverPtr_{nullptr};
+  // set by stopWorkers(), so that no request starts the worker again
+  bool rootSlabWorkerStopped_{false};
+  // last run in ms of the tier's periodic work, on the worker thread only
+  uint64_t lastRootTierPassMs_{0};
+  // time in ms before which a promotion of a root is not retried, by slot of
+  // the root. Set when a promotion found no DRAM for an image.
+  static constexpr size_t kPromoteBackoffSlots = 1024;
+  std::unique_ptr<std::atomic<uint64_t>[]> promoteBackoff_;
+  // rests of images whose read-miss key was served, by image key; at most
+  // kMaxPendingPromotions, each holding up to a slab of image data
+  static constexpr size_t kMaxPendingPromotions = 4;
+  std::mutex pendingPromotionsMutex_;
+  std::unordered_map<std::string, PendingPromotion> pendingPromotions_;
   std::unique_ptr<RootSlabMover> rootSlabMover_;
   std::atomic<uint64_t> rootSlabsDemoted_{0};
   std::atomic<uint64_t> rootItemsDemoted_{0};
@@ -3021,6 +3369,12 @@ class CacheAllocator : public CacheBase {
   std::atomic<uint64_t> rootImagesDropped_{0};
   std::atomic<uint64_t> rootItemsLostOnPromote_{0};
   std::atomic<uint64_t> rootItemsSuperseded_{0};
+  // slabs taken from another root without the tier, see reclaimRootSlab()
+  std::atomic<uint64_t> rootSlabsReclaimed_{0};
+  // slabs a root gave up to allocate, see grantSlabToRoot()
+  std::atomic<uint64_t> rootOwnSlabsReleased_{0};
+  std::atomic<uint64_t> rootSlabsGranted_{0};
+  std::atomic<uint64_t> rootSlabRequestsFailed_{0};
 
   // END private members
 
@@ -3338,23 +3692,30 @@ void CacheAllocator<CacheTrait>::initNvmCache(bool dramCacheAttached) {
   if (config_.rootSlabTier.enabled) {
     rootHotness_ = std::make_unique<RootHotness>(
         config_.rootSlabTier.hotnessHalfLifeSecs);
-    inlineDemoteGate_ = std::make_unique<std::atomic<uint64_t>[]>(
-        MemoryPoolManager::kMaxPools * kInlineDemoteClasses);
+    promoteBackoff_ =
+        std::make_unique<std::atomic<uint64_t>[]>(kPromoteBackoffSlots);
     nvmCache_->setSlabImageDropCb([this](const std::string& imageKey) {
-      if (rootNvmIndex_.drop(imageKey)) {
+      bool wasIndexed = false;
+      // a claimed image is left to the promotion that claimed it. One that is
+      // not indexed at all is left over from before a restart.
+      const bool destroy = rootNvmIndex_.evict(imageKey, &wasIndexed);
+      if (wasIndexed) {
         rootImagesDropped_.fetch_add(1, std::memory_order_relaxed);
       }
+      return destroy;
     });
   }
 }
 
 template <typename CacheTrait>
 void CacheAllocator<CacheTrait>::initWorkers() {
-  if (rootHotness_ && config_.rootSlabTier.workerInterval.count() > 0 &&
-      !rootSlabMover_) {
-    startNewWorker("RootSlabMover", rootSlabMover_,
-                   config_.rootSlabTier.workerInterval,
-                   std::function<void()>([this]() { moveRootSlabs(); }));
+  // With a tier worker interval the root slab worker runs from the start;
+  // otherwise the first slab request of a root starts it.
+  if (rootHotness_ && config_.rootSlabTier.workerInterval.count() > 0) {
+    std::lock_guard<std::mutex> l(rootSlabMoverStartMutex_);
+    if (rootSlabMoverPtr_.load(std::memory_order_relaxed) == nullptr) {
+      startRootSlabWorker();
+    }
   }
 
   if (config_.poolResizingEnabled() && !poolResizer_) {
@@ -3476,6 +3837,10 @@ CacheAllocator<CacheTrait>::allocate(PoolId poolId,
                                      uint32_t size,
                                      uint32_t ttlSecs,
                                      uint32_t creationTime) {
+  if (config_.rootExtractor) {
+    return allocateWithRoot(poolId, rootOfKey(key), key, size, ttlSecs,
+                            creationTime);
+  }
   if (creationTime == 0) {
     creationTime = util::getCurrentTimeSec();
   }
@@ -3491,14 +3856,10 @@ CacheAllocator<CacheTrait>::allocateWithRoot(PoolId poolId,
                                              uint32_t size,
                                              uint32_t ttlSecs,
                                              uint32_t creationTime) {
-  if (rootHash != kNoRootHash &&
-      !rootedAllocsUsed_.load(std::memory_order_relaxed)) {
-    rootedAllocsUsed_.store(true, std::memory_order_relaxed);
-  }
+  // A copy of the key in a slab image of the root goes stale once the new item
+  // is inserted, which insert() and insertOrReplace() record.
   if (rootHash != kNoRootHash && rootHotness_) {
     rootHotness_->recordAccess(rootHash, util::getCurrentTimeSec());
-    // a copy of this key in a slab image of the root is stale from now on
-    rootNvmIndex_.supersede(rootHash, {key.data(), key.size()});
   }
   if (creationTime == 0) {
     creationTime = util::getCurrentTimeSec();
@@ -3521,6 +3882,16 @@ CacheAllocator<CacheTrait>::allocateInternal(PoolId pid,
 
   SCOPE_FAIL { stats_.invalidAllocs.inc(); };
 
+  // Allocations without a root, such as fills from navy, take the root of the
+  // key from the extractor.
+  if (rootHash == kNoRootHash) {
+    rootHash = rootOfKey(key);
+  }
+  if (rootHash != kNoRootHash &&
+      !rootedAllocsUsed_.load(std::memory_order_relaxed)) {
+    rootedAllocsUsed_.store(true, std::memory_order_relaxed);
+  }
+
   // number of bytes required for this item
   const auto requiredSize = Item::getRequiredSize(key, size);
 
@@ -3537,16 +3908,7 @@ CacheAllocator<CacheTrait>::allocateInternal(PoolId pid,
         ->wakeUp();
   }
 
-  if (memory == nullptr && rootHash != kNoRootHash) {
-    // a colder root gives up a slab instead of this root evicting its own items
-    if (tryDemoteForAlloc(pid, cid, rootHash)) {
-      memory = allocator_->allocate(pid, requiredSize, rootHash);
-    }
-  }
-
-  if (memory == nullptr) {
-    memory = findEviction(pid, cid, rootHash);
-  }
+  memory = allocateForRootSlowPath(pid, cid, requiredSize, rootHash, memory);
 
   WriteHandle handle;
   if (memory != nullptr) {
@@ -3640,13 +4002,7 @@ CacheAllocator<CacheTrait>::allocateChainedItemInternal(const Item& parent,
   (*stats_.allocAttempts)[pid][cid].inc();
 
   void* memory = allocator_->allocate(pid, requiredSize, rootHash);
-  if (memory == nullptr && rootHash != kNoRootHash &&
-      tryDemoteForAlloc(pid, cid, rootHash)) {
-    memory = allocator_->allocate(pid, requiredSize, rootHash);
-  }
-  if (memory == nullptr) {
-    memory = findEviction(pid, cid, rootHash);
-  }
+  memory = allocateForRootSlowPath(pid, cid, requiredSize, rootHash, memory);
   if (memory == nullptr) {
     (*stats_.allocFailures)[pid][cid].inc();
     wakeUpPoolRebalancerOnAllocFailure();
@@ -4259,12 +4615,20 @@ void CacheAllocator<CacheTrait>::insertInMMContainer(Item& item) {
 
 template <typename CacheTrait>
 bool CacheAllocator<CacheTrait>::insert(const WriteHandle& handle) {
-  return insertImpl(handle, AllocatorApiEvent::INSERT);
+  const bool inserted = insertImpl(handle, AllocatorApiEvent::INSERT);
+  if (inserted) {
+    // after the insert, see supersedeRootKey()
+    if (rootHotness_) {
+      supersedeRootKey(rootOfItem(*handle), handle->getKey());
+    }
+  }
+  return inserted;
 }
 
 template <typename CacheTrait>
 bool CacheAllocator<CacheTrait>::insertImpl(const WriteHandle& handle,
-                                            AllocatorApiEvent event) {
+                                            AllocatorApiEvent event,
+                                            bool fromSlabImage) {
   XDCHECK(handle);
   XDCHECK(event == AllocatorApiEvent::INSERT ||
           event == AllocatorApiEvent::INSERT_FROM_NVM);
@@ -4272,7 +4636,7 @@ bool CacheAllocator<CacheTrait>::insertImpl(const WriteHandle& handle,
     throw std::invalid_argument("Handle is already accessible");
   }
 
-  if (nvmCache_ != nullptr && !handle->isNvmClean()) {
+  if (nvmCache_ != nullptr && !handle->isNvmClean() && !fromSlabImage) {
     throw std::invalid_argument("Can't use insert API with nvmCache enabled");
   }
 
@@ -4344,6 +4708,10 @@ CacheAllocator<CacheTrait>::insertOrReplace(const WriteHandle& handle) {
   }
 
   handle.unmarkNascent();
+  // after the insert, see supersedeRootKey()
+  if (rootHotness_) {
+    supersedeRootKey(rootOfItem(*handle), handle->getKey());
+  }
 
   XDCHECK(handle);
   const auto result =
@@ -4543,7 +4911,8 @@ std::pair<typename CacheAllocator<CacheTrait>::Item*,
 CacheAllocator<CacheTrait>::getNextCandidate(PoolId pid,
                                              ClassId cid,
                                              unsigned int& searchTries,
-                                             uint64_t rootHash) {
+                                             uint64_t rootHash,
+                                             uint32_t rootShard) {
   typename NvmCacheT::PutToken token;
   Item* toRecycle = nullptr;
   Item* candidate = nullptr;
@@ -4554,7 +4923,7 @@ CacheAllocator<CacheTrait>::getNextCandidate(PoolId pid,
   uint32_t shard = 0;
   if (isMMContainerSharded()) {
     // the items of a root are in one shard
-    shard = forRoot ? getMMShardOfRoot(rootHash) : pickEvictionShard(pid, cid);
+    shard = forRoot ? rootShard : pickEvictionShard(pid, cid);
     // the tail hint is for the unfiltered tail of the shard
     tailTime = forRoot
                    ? nullptr
@@ -4726,13 +5095,23 @@ CacheAllocator<CacheTrait>::findEviction(PoolId pid,
   // With a root filter an unlimited search ends once a few full passes over
   // the eviction queue found nothing of the root.
   const bool rootFilter = rootedAllocsUsed_.load(std::memory_order_relaxed);
-  const unsigned int searchLimit =
-      evictionSearchLimit(rootFilter && rootHash != kNoRootHash);
+  const bool forRoot = rootFilter && rootHash != kNoRootHash;
+  uint32_t rootShard = 0;
+  if (forRoot) {
+    // A root that owns no slab of the class has nothing to evict: skip the
+    // search instead of walking the queue past every other root's items.
+    const auto shard = getMMShardOfRoot(pid, cid, rootHash);
+    if (!shard) {
+      return nullptr;
+    }
+    rootShard = *shard;
+  }
+  const unsigned int searchLimit = evictionSearchLimit(forRoot);
   constexpr unsigned int kMaxEmptyRootPasses = 3;
   unsigned int emptyPasses = 0;
   while (searchLimit == 0 || searchLimit > searchTries) {
     auto [candidate, toRecycle] =
-        getNextCandidate(pid, cid, searchTries, rootHash);
+        getNextCandidate(pid, cid, searchTries, rootHash, rootShard);
 
     // Reached the end of the eviction queue but couldn't find a candidate,
     // start again.
@@ -4869,8 +5248,21 @@ CacheAllocator<CacheTrait>::remove(typename Item::Key key) {
   // put will check if there was a delete enqueued while the eviction was in
   // flight after removing from the hashtable.
   //
+  return removeKeyImpl(key, rootOfKey(key));
+}
+
+template <typename CacheTrait>
+typename CacheAllocator<CacheTrait>::RemoveRes
+CacheAllocator<CacheTrait>::removeKeyImpl(typename Item::Key key,
+                                          uint64_t rootHash) {
   stats_.numCacheRemoves.inc();
   HashedKey hk{key};
+
+  // A copy of the key in a slab image of the root must not come back. Recorded
+  // before the remove, for a promotion that inserts the copy meanwhile, and
+  // after it, for a demotion that collects the item meanwhile. See
+  // supersedeRootKey().
+  supersedeRootKey(rootHash, key);
 
   using Guard = typename NvmCacheT::DeleteTombStoneGuard;
   auto tombStone = nvmCache_ ? nvmCache_->createDeleteTombStone(hk) : Guard{};
@@ -4880,11 +5272,19 @@ CacheAllocator<CacheTrait>::remove(typename Item::Key key) {
     if (nvmCache_) {
       nvmCache_->remove(hk, std::move(tombStone));
     }
+    supersedeRootKey(rootHash, key);
     recordEvent(AllocatorApiEvent::REMOVE, key, AllocatorApiResult::NOT_FOUND);
     return RemoveRes::kNotFoundInRam;
   }
 
-  return removeImpl(hk, *handle, std::move(tombStone));
+  if (rootHash == kNoRootHash) {
+    // without a root extractor the item still knows its root
+    rootHash = rootOfItem(*handle);
+    supersedeRootKey(rootHash, key);
+  }
+  const auto res = removeImpl(hk, *handle, std::move(tombStone));
+  supersedeRootKey(rootHash, key);
+  return res;
 }
 
 template <typename CacheTrait>
@@ -4941,10 +5341,15 @@ CacheAllocator<CacheTrait>::remove(AccessIterator& it) {
   recordEvent(AllocatorApiEvent::REMOVE, it->getKey(),
               AllocatorApiResult::REMOVED, it.operator->());
   HashedKey hk{it->getKey()};
+  const auto rootHash = rootOfItem(*it);
+  supersedeRootKey(rootHash, hk.key());
   auto tombstone =
       nvmCache_ ? nvmCache_->createDeleteTombStone(hk) : DeleteTombStoneGuard{};
-  return removeImpl(hk, *it, std::move(tombstone), true /* removeFromNvm */,
-                    false /* recordApiEvent */);
+  const auto res =
+      removeImpl(hk, *it, std::move(tombstone), true /* removeFromNvm */,
+                 false /* recordApiEvent */);
+  supersedeRootKey(rootHash, hk.key());
+  return res;
 }
 
 template <typename CacheTrait>
@@ -4955,9 +5360,13 @@ CacheAllocator<CacheTrait>::remove(const ReadHandle& it) {
     throw std::invalid_argument("Trying to remove a null item handle");
   }
   HashedKey hk{it->getKey()};
+  const auto rootHash = rootOfItem(*it);
+  supersedeRootKey(rootHash, hk.key());
   auto tombstone =
       nvmCache_ ? nvmCache_->createDeleteTombStone(hk) : DeleteTombStoneGuard{};
-  return removeImpl(hk, *(it.getInternal()), std::move(tombstone));
+  const auto res = removeImpl(hk, *(it.getInternal()), std::move(tombstone));
+  supersedeRootKey(rootHash, hk.key());
+  return res;
 }
 
 template <typename CacheTrait>
@@ -5073,11 +5482,13 @@ template <typename CacheTrait>
 uint32_t CacheAllocator<CacheTrait>::getMMShardIndex(
     const Item& item) const noexcept {
   XDCHECK(isMMContainerSharded());
-  // The items of a root share a shard, so that an eviction for the root
-  // searches only the roots that map to the same shard.
-  const auto root = allocator_->getRootHashOrNone(&item);
+  // The items of a root share a shard, picked by the root's dense slot in the
+  // class, so that the roots spread evenly over the shards and an eviction for
+  // a root searches only the few roots of its shard.
+  uint32_t slot = 0;
+  const auto root = allocator_->getRootHashAndSlot(&item, slot);
   if (root != kNoRootHash) {
-    return getMMShardOfRoot(root);
+    return slot & (config_.mmContainerShards - 1);
   }
   // Fibonacci hash of the item's offset from the start of slab memory. Unlike
   // the key (chained items are rekeyed when their parent moves), the offset is
@@ -5093,13 +5504,14 @@ uint32_t CacheAllocator<CacheTrait>::getMMShardIndex(
 }
 
 template <typename CacheTrait>
-uint32_t CacheAllocator<CacheTrait>::getMMShardOfRoot(
-    uint64_t rootHash) const noexcept {
-  XDCHECK(isMMContainerSharded());
-  constexpr uint64_t kFibonacciMultiplier = 0x9E3779B97F4A7C15ULL;
-  return static_cast<uint32_t>(
-      (rootHash * kFibonacciMultiplier) >>
-      (64 - std::countr_zero(config_.mmContainerShards)));
+std::optional<uint32_t> CacheAllocator<CacheTrait>::getMMShardOfRoot(
+    PoolId pid, ClassId cid, uint64_t rootHash) const {
+  const auto slot =
+      allocator_->getPool(pid).getAllocationClass(cid).getRootSlot(rootHash);
+  if (!slot) {
+    return std::nullopt;
+  }
+  return *slot & (config_.mmContainerShards - 1);
 }
 
 template <typename CacheTrait>
@@ -5334,6 +5746,15 @@ CacheAllocator<CacheTrait>::findImpl(typename Item::Key key, AccessMode mode) {
 template <typename CacheTrait>
 typename CacheAllocator<CacheTrait>::WriteHandle
 CacheAllocator<CacheTrait>::findToWrite(typename Item::Key key) {
+  if (config_.rootExtractor) {
+    return findToWriteWithRoot(key, rootOfKey(key));
+  }
+  return findToWriteNoRoot(key);
+}
+
+template <typename CacheTrait>
+typename CacheAllocator<CacheTrait>::WriteHandle
+CacheAllocator<CacheTrait>::findToWriteNoRoot(typename Item::Key key) {
   auto handle = findImpl(key, AccessMode::kWrite);
   if (handle == nullptr) {
     return nullptr;
@@ -5345,6 +5766,9 @@ CacheAllocator<CacheTrait>::findToWrite(typename Item::Key key) {
 template <typename CacheTrait>
 typename CacheAllocator<CacheTrait>::ReadHandle
 CacheAllocator<CacheTrait>::find(typename Item::Key key) {
+  if (config_.rootExtractor) {
+    return findWithRoot(key, rootOfKey(key));
+  }
   return findImpl(key, AccessMode::kRead);
 }
 
@@ -6067,6 +6491,10 @@ void CacheAllocator<CacheTrait>::releaseSlabInternal(PoolId pid,
                                                      SlabImageBuilder* image) {
   stats_.numActiveSlabReleases.inc();
   SCOPE_EXIT { stats_.numActiveSlabReleases.dec(); };
+  // allocations made while this release moves items do not release slabs
+  // themselves, see allocateForRootSlowPath()
+  ++tlSlabReleaseDepth;
+  SCOPE_EXIT { --tlSlabReleaseDepth; };
 
   auto incReleaseStats = [this, mode]() {
     switch (mode) {
@@ -6174,7 +6602,8 @@ void CacheAllocator<CacheTrait>::releaseSlabImpl(
     }
 
     // Try to move this item and make sure we can free the memory. A slab that
-    // goes to navy as an image is evicted as a whole instead.
+    // goes to navy as an image, or is taken by another root, is evicted as a
+    // whole instead.
     if (image != nullptr || !moveForSlabRelease(item)) {
       // If moving fails, evict it
       evictForSlabRelease(item, image);
@@ -6349,8 +6778,12 @@ void CacheAllocator<CacheTrait>::evictForSlabRelease(Item& item,
   // no other reader can be added to the waiters list
   wakeUpWaiters(evicted->getKey(), {});
 
-  if (image != nullptr && addToSlabImage(*evicted, *image)) {
-    // the image owns the item now
+  if (image != nullptr && image->collect &&
+      addToSlabImage(*evicted, *image)) {
+    // The image owns the item now. The put token is not used, and holds a
+    // view of the item's key: it must go before the item is released below,
+    // or its destructor removes whatever key that memory holds by then.
+    token = {};
   } else if (token.isValid() && shouldWriteToNvmCacheExclusive(*evicted)) {
     nvmCache_->put(*evicted, std::move(token));
   } else if (shouldUpdateAccessTimeMap(*evicted)) {
@@ -6368,6 +6801,9 @@ void CacheAllocator<CacheTrait>::evictForSlabRelease(Item& item,
 
   stats_.numEvictionSuccesses.inc();
 
+  // An unused put token holds a view of the item's key; drop it while the key
+  // is still there.
+  token = {};
   XDCHECK(evicted->getRefCount() == 0);
   const auto res =
       releaseBackToAllocator(*evicted, RemoveContext::kEviction, false);
@@ -6380,12 +6816,19 @@ bool CacheAllocator<CacheTrait>::addToSlabImage(Item& evicted,
   if (!nvmCache_ || evicted.isExpired()) {
     return false;
   }
-  std::string payload;
-  if (!nvmCache_->encodeForSlabImage(evicted, payload)) {
+  // An item with a current copy in navy needs no record: it is evicted the
+  // usual way, keeps its navy copy, and its destructor runs when navy drops
+  // that copy. A read finds it in navy like any evicted item.
+  if (evicted.isNvmClean() && !evicted.isNvmEvicted()) {
+    return false;
+  }
+  auto& chunk = image.current();
+  if (!nvmCache_->appendToSlabImage(evicted, chunk.writer)) {
     return false;
   }
   const auto key = evicted.getKey();
-  image.writer.add({key.data(), key.size()}, payload);
+  chunk.keyHashes.push_back(
+      SlabImageKeyFilter::hashKey({key.data(), key.size()}));
   // the destructor runs when the image goes away
   evicted.markNvmClean();
   evicted.unmarkNvmEvicted();
@@ -6396,49 +6839,285 @@ template <typename CacheTrait>
 void CacheAllocator<CacheTrait>::finishSlabImage(uint64_t rootHash,
                                                  PoolId pid,
                                                  SlabImageBuilder& image) {
-  const auto numItems = image.writer.numRecords();
-  if (numItems == 0) {
-    return;
+  // every chunk is an image of its own, with its own key filter
+  for (auto& chunk : image.chunks) {
+    const auto numItems = chunk.writer.numRecords();
+    if (numItems == 0) {
+      continue;
+    }
+    const auto data = chunk.writer.data();
+    auto key = rootNvmIndex_.makeKey(rootHash);
+    if (!nvmCache_->putSlabImage(key, chunk.writer, pid)) {
+      rootImageWriteFailures_.fetch_add(1, std::memory_order_relaxed);
+      nvmCache_->destroySlabImage({data.data(), data.size()},
+                                  DestructorContext::kEvictedFromNVM);
+      continue;
+    }
+    rootNvmIndex_.add(rootHash,
+                      RootNvmIndex::Image{std::move(key),
+                                          static_cast<uint32_t>(numItems),
+                                          data.size(), static_cast<int8_t>(pid),
+                                          SlabImageKeyFilter{chunk.keyHashes}});
+    rootItemsDemoted_.fetch_add(numItems, std::memory_order_relaxed);
   }
-  const auto& data = image.writer.data();
-  auto key = rootNvmIndex_.makeKey(rootHash);
-  if (!nvmCache_->putSlabImage(key, data, pid)) {
-    rootImageWriteFailures_.fetch_add(1, std::memory_order_relaxed);
-    nvmCache_->destroySlabImage(data, DestructorContext::kEvictedFromNVM);
-    return;
-  }
-  rootNvmIndex_.add(rootHash,
-                    RootNvmIndex::Image{std::move(key),
-                                        static_cast<uint32_t>(numItems),
-                                        data.size(), static_cast<int8_t>(pid)});
-  rootItemsDemoted_.fetch_add(numItems, std::memory_order_relaxed);
 }
 
 template <typename CacheTrait>
-bool CacheAllocator<CacheTrait>::tryDemoteForAlloc(PoolId pid,
-                                                   ClassId cid,
-                                                   uint64_t rootHash) {
-  if (!rootSlabTierActive() || pid < 0 || cid < 0) {
+bool CacheAllocator<CacheTrait>::requestSlabForRoot(PoolId pid,
+                                                    ClassId cid,
+                                                    uint64_t rootHash,
+                                                    bool wait) {
+  if (shutDownStarted_.load(std::memory_order_relaxed)) {
     return false;
   }
-  auto& gate = inlineDemoteGate_[static_cast<size_t>(pid) *
-                                     kInlineDemoteClasses +
-                                 static_cast<size_t>(cid)];
+  // the first request starts the worker, so a cache without roots runs none
+  if (rootSlabMoverPtr_.load(std::memory_order_acquire) == nullptr) {
+    std::lock_guard<std::mutex> l(rootSlabMoverStartMutex_);
+    if (rootSlabMoverPtr_.load(std::memory_order_relaxed) == nullptr &&
+        !rootSlabWorkerStopped_ &&
+        !shutDownStarted_.load(std::memory_order_relaxed)) {
+      startRootSlabWorker();
+    }
+  }
+  auto* worker = rootSlabMoverPtr_.load(std::memory_order_acquire);
+  if (worker == nullptr) {
+    return false;
+  }
+
+  const auto key = slabRequestKey(pid, cid, rootHash);
+  std::unique_lock<std::mutex> l(slabRequests_.mutex);
+  if (slabRequests_.pending.insert(key).second) {
+    slabRequests_.queue.push_back(SlabRequest{pid, cid, rootHash});
+  }
+  l.unlock();
+  worker->wakeUp();
+  if (!wait || config_.rootSlabTier.slabRequestWaitMs == 0) {
+    return false;
+  }
+  // The worker may wait for an item this thread holds while it frees a slab.
+  // The wait is bounded, so this thread then fails its allocation and lets
+  // go of the item.
+  l.lock();
+  return slabRequests_.served.wait_for(
+      l, std::chrono::milliseconds{config_.rootSlabTier.slabRequestWaitMs},
+      [&] { return slabRequests_.pending.count(key) == 0; });
+}
+
+template <typename CacheTrait>
+void CacheAllocator<CacheTrait>::startRootSlabWorker() {
+  // with a tier worker interval the worker also demotes and promotes on its
+  // own; otherwise it runs when a request wakes it
+  const auto interval = config_.rootSlabTier.workerInterval.count() > 0
+                            ? config_.rootSlabTier.workerInterval
+                            : std::chrono::milliseconds{1000};
+  // before the worker thread runs, which reads it
+  lastRootTierPassMs_ = util::getCurrentTimeMs();
+  if (startNewWorker("RootSlabMover", rootSlabMover_, interval,
+                     std::function<void()>([this]() {
+                       tlIsRootSlabWorker = true;
+                       runRootSlabWorker();
+                     }))) {
+    rootSlabMoverPtr_.store(rootSlabMover_.get(), std::memory_order_release);
+  }
+}
+
+template <typename CacheTrait>
+void CacheAllocator<CacheTrait>::runRootSlabWorker() {
+  // serve the slab requests queued so far; ones that come in meanwhile wake
+  // the worker again
+  while (true) {
+    SlabRequest req;
+    {
+      std::lock_guard<std::mutex> l(slabRequests_.mutex);
+      if (slabRequests_.queue.empty()) {
+        break;
+      }
+      req = slabRequests_.queue.front();
+      slabRequests_.queue.pop_front();
+    }
+    bool granted = false;
+    try {
+      granted = grantSlabToRoot(req.pid, req.cid, req.root);
+    } catch (const std::exception& ex) {
+      XLOGF(ERR, "Could not grant a slab to root {}: {}", req.root, ex.what());
+    }
+    if (!granted) {
+      rootSlabRequestsFailed_.fetch_add(1, std::memory_order_relaxed);
+    }
+    {
+      std::lock_guard<std::mutex> l(slabRequests_.mutex);
+      slabRequests_.pending.erase(slabRequestKey(req.pid, req.cid, req.root));
+    }
+    slabRequests_.served.notify_all();
+  }
+
+  // Free slabs ahead of demand, so that most allocations find one without
+  // a request; on every wake-up, since requests mean slabs are short.
+  refillSlabReserve();
+
+  // The tier's own work runs every workerInterval, not on each wake-up for a
+  // request. Without an interval, queued rests wait for misses on their keys,
+  // promoteRoot() or shutdown.
+  const auto interval = config_.rootSlabTier.workerInterval;
+  if (!rootSlabTierActive() || interval.count() == 0) {
+    return;
+  }
   const uint64_t now = util::getCurrentTimeMs();
-  uint64_t next = gate.load(std::memory_order_relaxed);
-  // UINT64_MAX while a demotion of the class is running
-  if (now < next || !gate.compare_exchange_strong(next, UINT64_MAX)) {
+  if (now < lastRootTierPassMs_ + static_cast<uint64_t>(interval.count())) {
+    return;
+  }
+  lastRootTierPassMs_ = now;
+  // the rests of images whose read-miss key was served
+  runPendingPromotions();
+  moveRootSlabs();
+}
+
+template <typename CacheTrait>
+bool CacheAllocator<CacheTrait>::grantSlabToRoot(PoolId pid,
+                                                 ClassId cid,
+                                                 uint64_t rootHash) {
+  auto& ac = allocator_->getPool(pid).getAllocationClass(cid);
+  // the root may have found room since it asked
+  if (ac.rootHasSpace(rootHash)) {
+    return true;
+  }
+  auto giveFreeSlab = [&]() {
+    if (!allocator_->addSlabToRoot(pid, cid, rootHash)) {
+      return false;
+    }
+    rootSlabsGranted_.fetch_add(1, std::memory_order_relaxed);
+    return true;
+  };
+  if (giveFreeSlab()) {
+    return true;
+  }
+
+  // free a slab of the pool, then give it to the root
+  bool freed = false;
+  if (rootSlabTierActive()) {
+    freed = demoteColdestRootSlab(pid, cid, rootHash);
+    uint64_t coldest = kNoRootHash;
+    ClassId coldestCid = Slab::kInvalidClassId;
+    if (!freed && coldestRootOfPool(pid, coldest, coldestCid) &&
+        coldestCid != cid && coldest != rootHash &&
+        rootHotness_->colder(coldest, rootHash, util::getCurrentTimeSec())) {
+      freed = demoteColdestRootSlab(pid, coldestCid, rootHash);
+    }
+  } else {
+    freed = reclaimRootSlab(pid, cid, rootHash);
+  }
+  if (!freed) {
+    // Last resort: the root's own emptiest slab, for a root that owns slabs
+    // of the class but finds nothing to evict.
+    const Slab* own = ac.getRootSlabForRelease(rootHash);
+    if (own != nullptr &&
+        releaseRootSlab(pid, cid, rootHash, own, rootSlabTierActive())) {
+      rootOwnSlabsReleased_.fetch_add(1, std::memory_order_relaxed);
+      freed = true;
+    }
+  }
+  // Another allocation of the pool may take the freed slab before it is
+  // given to the root; that one needed memory too.
+  return (freed && giveFreeSlab()) || ac.rootHasSpace(rootHash);
+}
+
+template <typename CacheTrait>
+bool CacheAllocator<CacheTrait>::reclaimRootSlab(PoolId pid,
+                                                 ClassId cid,
+                                                 uint64_t rootHash) {
+  const auto rootSlabs =
+      allocator_->getPool(pid).getAllocationClass(cid).getRootSlabs();
+  uint32_t ownSlabs = 0;
+  for (const auto& rs : rootSlabs) {
+    if (rs.root == rootHash) {
+      ownSlabs = rs.numSlabs;
+      break;
+    }
+  }
+
+  const auto now = util::getCurrentTimeSec();
+  const AllocationClass::RootSlab* victim = nullptr;
+  for (const auto& rs : rootSlabs) {
+    if (rs.root == rootHash || rootSlabHeld(rs)) {
+      continue;
+    }
+    if (rootHotness_) {
+      // a root only gives way to a hotter one
+      if (rootHotness_->colder(rs.root, rootHash, now) &&
+          (victim == nullptr ||
+           rootHotness_->colder(rs.root, victim->root, now))) {
+        victim = &rs;
+      }
+    } else if ((rs.numSlabs >= 2 || ownSlabs == 0) &&
+               rs.numSlabs > ownSlabs &&
+               (victim == nullptr || rs.numSlabs > victim->numSlabs)) {
+      // Slabs drift from the largest roots to the smallest, which levels the
+      // roots instead of letting the first ones keep every slab. A root keeps
+      // its last slab of the class, unless the requester has none, so that two
+      // roots with a slab each do not take one from each other in turn; the
+      // hold time (rootSlabHeld) paces a root without a slab.
+      victim = &rs;
+    }
+  }
+  if (victim == nullptr) {
     return false;
   }
-  bool demoted = false;
-  SCOPE_EXIT {
-    gate.store(demoted ? 0
-                       : util::getCurrentTimeMs() +
-                             config_.rootSlabTier.inlineDemoteIntervalMs,
-               std::memory_order_relaxed);
-  };
-  demoted = demoteColdestRootSlab(pid, cid, rootHash);
-  return demoted;
+  // the slab with the fewest live items, so the fewest are evicted
+  const Slab* slab = allocator_->getPool(pid)
+                         .getAllocationClass(cid)
+                         .getRootSlabForRelease(victim->root);
+  if (slab == nullptr ||
+      !releaseRootSlab(pid, cid, victim->root, slab, /* toNavy */ false)) {
+    return false;
+  }
+  rootSlabsReclaimed_.fetch_add(1, std::memory_order_relaxed);
+  return true;
+}
+
+template <typename CacheTrait>
+bool CacheAllocator<CacheTrait>::releaseRootSlab(PoolId pid,
+                                                 ClassId cid,
+                                                 uint64_t root,
+                                                 const Slab* slab,
+                                                 bool toNavy) {
+  if (!toNavy) {
+    try {
+      // Rebalance without a receiver returns the slab to the pool. The items
+      // are evicted, not moved: the root may own no other slab, and a move
+      // would only evict its other items to make room.
+      SlabImageBuilder evictOnly(/* collectItems */ false);
+      releaseSlabInternal(pid, cid, Slab::kInvalidClassId,
+                          SlabReleaseMode::kRebalance, slab->memoryAtOffset(0),
+                          &evictOnly);
+    } catch (const std::exception& ex) {
+      XLOGF(DBG, "Could not release a slab of root {}: {}", root, ex.what());
+      return false;
+    }
+    return true;
+  }
+
+  // Records writes of the root's keys from before the first item goes into
+  // the image until the image is indexed, see supersedeRootKey().
+  RootNvmIndex::Hold hold(rootNvmIndex_, root,
+                          RootNvmIndex::Hold::Kind::kDemotion);
+  SlabImageBuilder image(/* collectItems */ true,
+                         config_.rootSlabTier.imageChunkBytes);
+  bool released = false;
+  try {
+    // rebalance without a receiver returns the slab to the pool
+    releaseSlabInternal(pid, cid, Slab::kInvalidClassId,
+                        SlabReleaseMode::kRebalance, slab->memoryAtOffset(0),
+                        &image);
+    released = true;
+  } catch (const std::exception& ex) {
+    XLOGF(DBG, "Could not demote a slab of root {}: {}", root, ex.what());
+  }
+  // items evicted before a failure are in the image and must not be lost
+  finishSlabImage(root, pid, image);
+  if (released) {
+    rootSlabsDemoted_.fetch_add(1, std::memory_order_relaxed);
+  }
+  return released;
 }
 
 template <typename CacheTrait>
@@ -6454,7 +7133,10 @@ bool CacheAllocator<CacheTrait>::demoteColdestRootSlab(PoolId pid,
   std::vector<uint64_t> roots;
   roots.reserve(rootSlabs.size());
   for (const auto& rootSlab : rootSlabs) {
-    roots.push_back(rootSlab.first);
+    // a root that just took a slab keeps it for a while
+    if (!rootSlabHeld(rootSlab)) {
+      roots.push_back(rootSlab.root);
+    }
   }
 
   const auto now = util::getCurrentTimeSec();
@@ -6468,34 +7150,15 @@ bool CacheAllocator<CacheTrait>::demoteColdestRootSlab(PoolId pid,
     return false;
   }
 
-  const Slab* slab = nullptr;
-  for (const auto& rootSlab : rootSlabs) {
-    if (rootSlab.first == victim) {
-      slab = rootSlab.second;
-      break;
-    }
-  }
+  // the slab with the fewest live items: the smallest image and the fewest
+  // items to evict
+  const Slab* slab = allocator_->getPool(pid)
+                         .getAllocationClass(cid)
+                         .getRootSlabForRelease(victim);
   if (slab == nullptr) {
     return false;
   }
-
-  SlabImageBuilder image;
-  bool released = false;
-  try {
-    // rebalance without a receiver returns the slab to the pool
-    releaseSlabInternal(pid, cid, Slab::kInvalidClassId,
-                        SlabReleaseMode::kRebalance, slab->memoryAtOffset(0),
-                        &image);
-    released = true;
-  } catch (const std::exception& ex) {
-    XLOGF(DBG, "Could not demote a slab of root {}: {}", victim, ex.what());
-  }
-  // items evicted before a failure are in the image and must not be lost
-  finishSlabImage(victim, pid, image);
-  if (released) {
-    rootSlabsDemoted_.fetch_add(1, std::memory_order_relaxed);
-  }
-  return released;
+  return releaseRootSlab(pid, cid, victim, slab, /* toNavy */ true);
 }
 
 template <typename CacheTrait>
@@ -6504,49 +7167,545 @@ size_t CacheAllocator<CacheTrait>::promoteRoot(uint64_t rootHash,
   if (rootHash == kNoRootHash || !rootSlabTierActive()) {
     return 0;
   }
+  // the rests of images whose read-miss keys were served come first
+  size_t promoted = runPendingPromotions(rootHash);
+  auto images = rootNvmIndex_.peek(rootHash);
+  if (maxSlabs != SIZE_MAX) {
+    // A slab may be in several images (see imageChunkBytes): promote about
+    // `maxSlabs` slabs worth of them, the ones take() would return first,
+    // and at least one.
+    const uint64_t budget = static_cast<uint64_t>(maxSlabs) * Slab::kSize;
+    uint64_t bytes = 0;
+    size_t keep = 0;
+    while (keep < images.size() && (keep == 0 || bytes < budget)) {
+      bytes += images[images.size() - 1 - keep].bytes;
+      ++keep;
+    }
+    images.erase(images.begin(), images.end() - keep);
+  }
+  return promoted + promoteImages(rootHash, std::move(images));
+}
 
+template <typename CacheTrait>
+size_t CacheAllocator<CacheTrait>::promoteRootForKey(uint64_t rootHash,
+                                                     folly::StringPiece key,
+                                                     bool& waited,
+                                                     WriteHandle* served) {
+  waited = false;
+  if (rootHash == kNoRootHash || !rootSlabTierActive()) {
+    return 0;
+  }
+  const std::string_view keyView{key.data(), key.size()};
+  const uint64_t keyHash = SlabImageKeyFilter::hashKey(keyView);
+  const std::chrono::milliseconds wait{config_.rootSlabTier.missWaitMs};
+  // A demotion of the root unlinks its items before their image is indexed.
+  // It holds the root before it unlinks any, so a key that missed because of
+  // it finds the hold here, and its image after the wait.
+  if (wait.count() > 0) {
+    waited = rootNvmIndex_.waitForDemotions(rootHash, wait);
+  }
+
+  // the waits for claims below get their own budget
+  const auto deadline = std::chrono::steady_clock::now() + wait;
+  size_t promoted = 0;
+  // A claim by another thread can end with the key still in navy: a promotion
+  // that found no DRAM gives the image back, and the rest of an image whose
+  // keys were served is written again as a new image. So when a claim ends
+  // without the key in DRAM, look again, until the key is in DRAM, no image
+  // and no claim may hold it, or the deadline passes. A miss is only returned
+  // then, so the key can not come back after it.
+  for (bool again = true; again;) {
+    again = false;
+    // only the images that may hold the key; the root's other images are left
+    // to the background worker, or to misses of their own keys
+    std::vector<std::string> claimed;
+    auto images = rootNvmIndex_.peekForKey(rootHash, keyHash, &claimed);
+
+    // A miss serves its own key even while whole-image promotions of the root
+    // back off for lack of DRAM: one item is cheap. If the key can not be
+    // allocated, its record is evicted, so the miss holds.
+    if (!images.empty()) {
+      RootNvmIndex::Hold hold(rootNvmIndex_, rootHash);
+      for (auto& image : images) {
+        typename NvmCacheT::SlabImageBuffer buffer;
+        if (!readAndClaimImage(image, buffer)) {
+          // another promotion may have claimed it after the peek
+          claimed.push_back(image.key);
+          continue;
+        }
+        promoted += serveFromImage(rootHash, std::move(image),
+                                   std::move(buffer), keyView, served);
+        if (served != nullptr && *served) {
+          return promoted;
+        }
+        // The key is in DRAM, perhaps put there by another thread: the other
+        // candidates are false positives of their filters. Tell the caller to
+        // look it up again, which it only does if something happened.
+        if (findInternal(key)) {
+          waited = true;
+          return promoted;
+        }
+      }
+    }
+
+    // Another thread claimed an image that may hold the key. Until the
+    // deadline, look for the key in DRAM (the other thread may serve it), take
+    // the rest of the image if it got queued and serve the key from it here,
+    // or wait in short steps for the claim to end.
+    constexpr std::chrono::milliseconds kStep{1};
+    for (const auto& imageKey : claimed) {
+      while (true) {
+        if (findInternal(key)) {
+          waited = true;
+          return promoted;
+        }
+        if (auto job = takePendingPromotion(imageKey)) {
+          bool noMemory = false;
+          promoted += serveKeyFromJob(*job, keyView, noMemory, served);
+          promoted += queueOrRunPendingPromotion(std::move(*job));
+          waited = true;
+          break;
+        }
+        if (!rootNvmIndex_.isClaimed(imageKey)) {
+          // the promotion ended; the key may be in DRAM, in an image again,
+          // or gone
+          waited = true;
+          again = true;
+          break;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+          break;
+        }
+        rootNvmIndex_.waitForClaim(
+            imageKey,
+            std::min<std::chrono::milliseconds>(
+                kStep, std::chrono::duration_cast<std::chrono::milliseconds>(
+                           deadline - now) +
+                           std::chrono::milliseconds{1}));
+      }
+    }
+    if (again && (findInternal(key) ||
+                  std::chrono::steady_clock::now() >= deadline)) {
+      again = false;
+    }
+  }
+  return promoted;
+}
+
+template <typename CacheTrait>
+bool CacheAllocator<CacheTrait>::promoteBackedOff(uint64_t rootHash) const {
+  return util::getCurrentTimeMs() <
+         promoteBackoff_[rootHash % kPromoteBackoffSlots].load(
+             std::memory_order_relaxed);
+}
+
+template <typename CacheTrait>
+void CacheAllocator<CacheTrait>::backOffPromotion(uint64_t rootHash) {
+  promoteBackoff_[rootHash % kPromoteBackoffSlots].store(
+      util::getCurrentTimeMs() + config_.rootSlabTier.promoteRetryIntervalMs,
+      std::memory_order_relaxed);
+}
+
+template <typename CacheTrait>
+bool CacheAllocator<CacheTrait>::readAndClaimImage(
+    const RootNvmIndex::Image& image,
+    typename NvmCacheT::SlabImageBuffer& buffer) {
+  // Navy may have evicted it, and ran the destructors then. Forget it if its
+  // eviction did not already, so later misses do not look it up again.
+  bool notFound = false;
+  if (!nvmCache_->getSlabImage(image.key, buffer, &notFound)) {
+    // An image navy can not read right now stays indexed: dropping it would
+    // leave its records in navy with nobody to promote them or run their
+    // destructors.
+    if (notFound) {
+      rootNvmIndex_.drop(image.key);
+    }
+    return false;
+  }
+  // Whoever takes the image out of the index owns its records. If navy
+  // evicted it since the read, its destructors ran there.
+  return rootNvmIndex_.claim(image.key);
+}
+
+template <typename CacheTrait>
+size_t CacheAllocator<CacheTrait>::promoteImages(
+    uint64_t rootHash,
+    std::vector<RootNvmIndex::Image> images,
+    std::vector<std::string>* lostClaims) {
+  if (images.empty() || promoteBackedOff(rootHash)) {
+    return 0;
+  }
+  // Records writes and removes of the root's keys while its images are out of
+  // the index and their items are not inserted yet, see supersedeRootKey().
+  RootNvmIndex::Hold hold(rootNvmIndex_, rootHash);
+  size_t promoted = 0;
+  for (auto& image : images) {
+    typename NvmCacheT::SlabImageBuffer buffer;
+    if (!readAndClaimImage(image, buffer)) {
+      if (lostClaims != nullptr) {
+        lostClaims->push_back(image.key);
+      }
+      continue;
+    }
+    bool keptInNavy = false;
+    promoted += promoteClaimedImage(rootHash, image, buffer.data,
+                                    /* servedKeys */ {}, keptInNavy);
+    if (keptInNavy) {
+      break;
+    }
+  }
+  return promoted;
+}
+
+template <typename CacheTrait>
+size_t CacheAllocator<CacheTrait>::serveFromImage(
+    uint64_t rootHash,
+    RootNvmIndex::Image image,
+    typename NvmCacheT::SlabImageBuffer buffer,
+    std::string_view key,
+    WriteHandle* out) {
+  PendingPromotion job{rootHash, std::move(image), std::move(buffer), {},
+                       RootNvmIndex::Hold(rootNvmIndex_, rootHash)};
+  bool noMemory = false;
+  const size_t promoted = serveKeyFromJob(job, key, noMemory, out);
+  if (noMemory) {
+    // whole-image promotions would not find DRAM either
+    backOffPromotion(rootHash);
+  }
+  return promoted + queueOrRunPendingPromotion(std::move(job));
+}
+
+template <typename CacheTrait>
+size_t CacheAllocator<CacheTrait>::serveKeyFromJob(PendingPromotion& job,
+                                                   std::string_view key,
+                                                   bool& noMemory,
+                                                   WriteHandle* out) {
+  noMemory = false;
+  for (const auto& served : job.servedKeys) {
+    if (served == key) {
+      return 0;
+    }
+  }
+  // the record of the key, if the filter was right
+  std::string_view payload;
+  {
+    SlabImageReader reader(job.buffer.data);
+    std::string_view k;
+    std::string_view p;
+    while (reader.next(k, p)) {
+      if (k == key) {
+        payload = p;
+        break;
+      }
+    }
+  }
+  StaleKeys isStale(rootNvmIndex_, job.root);
+  // A stale or expired record is left to the promotion of the rest, which
+  // runs its destructor.
+  if (payload.empty() || isStale(key)) {
+    return 0;
+  }
+  bool expired = false;
+  WriteHandle served = nvmCache_->allocateForSlabImage(
+      {key.data(), key.size()}, {payload.data(), payload.size()}, job.root,
+      expired);
+  if (!served) {
+    noMemory = !expired;
+    if (noMemory) {
+      // The read reports a miss, so the record must not come back later: it
+      // is evicted here, as the key would be from DRAM for lack of memory.
+      SlabImageWriter single;
+      single.add(key, payload);
+      const auto record = single.data();
+      nvmCache_->destroySlabImage({record.data(), record.size()},
+                                  DestructorContext::kEvictedFromNVM);
+      job.servedKeys.emplace_back(key);
+      rootItemsLostOnPromote_.fetch_add(1, std::memory_order_relaxed);
+    }
+    return 0;
+  }
+  if (!nvmCache_->fillFromSlabImage(served, {payload.data(), payload.size()})) {
+    // still nascent, so it goes without a destructor; the promotion of the
+    // rest deals with the record
+    return 0;
+  }
+
+  // From here the item holds the only copy of the record, and the record is
+  // skipped when the rest of the image is promoted. Dropping the handle runs
+  // its destructor.
+  job.servedKeys.emplace_back(key);
+  if (isStale(key)) {
+    rootItemsSuperseded_.fetch_add(1, std::memory_order_relaxed);
+    return 0;
+  }
+  // a copy that was inserted meanwhile is newer and wins
+  if (!insertImpl(served, AllocatorApiEvent::INSERT_FROM_NVM,
+                  /* fromSlabImage */ true)) {
+    return 0;
+  }
+  if (isStale(key)) {
+    // a remove that raced the insert, see supersedeRootKey()
+    removeImpl(HashedKey{served->getKey()}, *served, DeleteTombStoneGuard{},
+               /* removeFromNvm */ false, /* recordApiEvent */ false);
+    rootItemsSuperseded_.fetch_add(1, std::memory_order_relaxed);
+    return 0;
+  }
+  rootItemsPromoted_.fetch_add(1, std::memory_order_relaxed);
+  if (out != nullptr) {
+    *out = std::move(served);
+  }
+  return 1;
+}
+
+template <typename CacheTrait>
+size_t CacheAllocator<CacheTrait>::queueOrRunPendingPromotion(
+    PendingPromotion job) {
+  if (queuePendingPromotion(job)) {
+    return 0;
+  }
+  return runPendingPromotion(std::move(job));
+}
+
+template <typename CacheTrait>
+bool CacheAllocator<CacheTrait>::queuePendingPromotion(PendingPromotion& job) {
+  std::lock_guard<std::mutex> l(pendingPromotionsMutex_);
+  if (pendingPromotions_.size() >= kMaxPendingPromotions) {
+    return false;
+  }
+  const auto imageKey = job.image.key;
+  pendingPromotions_.emplace(imageKey, std::move(job));
+  return true;
+}
+
+template <typename CacheTrait>
+std::optional<typename CacheAllocator<CacheTrait>::PendingPromotion>
+CacheAllocator<CacheTrait>::takePendingPromotion(const std::string& imageKey) {
+  std::lock_guard<std::mutex> l(pendingPromotionsMutex_);
+  auto it = pendingPromotions_.find(imageKey);
+  if (it == pendingPromotions_.end()) {
+    return std::nullopt;
+  }
+  auto job = std::move(it->second);
+  pendingPromotions_.erase(it);
+  return job;
+}
+
+template <typename CacheTrait>
+size_t CacheAllocator<CacheTrait>::runPendingPromotion(PendingPromotion job) {
+  bool keptInNavy = false;
+  return promoteClaimedImage(job.root, job.image, job.buffer.data,
+                             job.servedKeys, keptInNavy);
+}
+
+template <typename CacheTrait>
+size_t CacheAllocator<CacheTrait>::runPendingPromotions(uint64_t root) {
+  std::vector<PendingPromotion> jobs;
+  {
+    std::lock_guard<std::mutex> l(pendingPromotionsMutex_);
+    for (auto it = pendingPromotions_.begin();
+         it != pendingPromotions_.end();) {
+      if (root == kNoRootHash || it->second.root == root) {
+        jobs.push_back(std::move(it->second));
+        it = pendingPromotions_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+  size_t promoted = 0;
+  for (auto& job : jobs) {
+    promoted += runPendingPromotion(std::move(job));
+  }
+  return promoted;
+}
+
+template <typename CacheTrait>
+void CacheAllocator<CacheTrait>::keepImageInNavy(
+    uint64_t rootHash,
+    RootNvmIndex::Image image,
+    std::string_view data,
+    const ServedKeys& servedKeys) {
+  backOffPromotion(rootHash);
+  if (servedKeys.empty()) {
+    // The image in navy is still whole: index it again. If navy evicted it
+    // meanwhile, it left the records to this promotion.
+    if (!rootNvmIndex_.unclaim(rootHash, image)) {
+      nvmCache_->destroySlabImage({data.data(), data.size()},
+                                  DestructorContext::kEvictedFromNVM);
+      rootItemsLostOnPromote_.fetch_add(image.numItems,
+                                        std::memory_order_relaxed);
+    }
+    return;
+  }
+
+  // The image in navy still has the records of the served keys, which live
+  // in DRAM now: write the rest as a new image and drop the old one.
+  auto isServed = [&](std::string_view k) {
+    for (const auto& served : servedKeys) {
+      if (served == k) {
+        return true;
+      }
+    }
+    return false;
+  };
+  SlabImageWriter writer(NvmCacheT::slabImageHeadroom(), data.size());
+  std::vector<uint64_t> keyHashes;
+  {
+    SlabImageReader reader(data);
+    std::string_view k;
+    std::string_view p;
+    while (reader.next(k, p)) {
+      if (!isServed(k)) {
+        writer.add(k, p);
+        keyHashes.push_back(SlabImageKeyFilter::hashKey(k));
+      }
+    }
+  }
+  // The old image stays claimed until the new one is indexed, so a read never
+  // finds neither.
+  SCOPE_EXIT {
+    nvmCache_->removeSlabImage(image.key);
+    rootNvmIndex_.release(image.key);
+  };
+  if (writer.numRecords() == 0) {
+    return;
+  }
+  auto key = rootNvmIndex_.makeKey(rootHash);
+  if (!nvmCache_->putSlabImage(key, writer, static_cast<PoolId>(image.pid))) {
+    rootImageWriteFailures_.fetch_add(1, std::memory_order_relaxed);
+    const auto rest = writer.data();
+    nvmCache_->destroySlabImage({rest.data(), rest.size()},
+                                DestructorContext::kEvictedFromNVM);
+    rootItemsLostOnPromote_.fetch_add(writer.numRecords(),
+                                      std::memory_order_relaxed);
+    return;
+  }
+  rootNvmIndex_.add(
+      rootHash,
+      RootNvmIndex::Image{std::move(key),
+                          static_cast<uint32_t>(writer.numRecords()),
+                          writer.data().size(), image.pid,
+                          SlabImageKeyFilter{keyHashes}});
+}
+
+template <typename CacheTrait>
+size_t CacheAllocator<CacheTrait>::promoteClaimedImage(
+    uint64_t rootHash,
+    const RootNvmIndex::Image& image,
+    std::string_view data,
+    const ServedKeys& servedKeys,
+    bool& keptInNavy) {
+  keptInNavy = false;
   // the destructor of a record that does not make it back to DRAM
   auto destroyRecord = [this](std::string_view key, std::string_view payload) {
     SlabImageWriter single;
     single.add(key, payload);
-    nvmCache_->destroySlabImage(single.data(),
+    const auto record = single.data();
+    nvmCache_->destroySlabImage({record.data(), record.size()},
                                 DestructorContext::kEvictedFromNVM);
   };
+  StaleKeys isStale(rootNvmIndex_, rootHash);
 
-  size_t promoted = 0;
-  std::unordered_set<std::string> superseded;
-  auto images = rootNvmIndex_.take(rootHash, maxSlabs, &superseded);
-  for (const auto& image : images) {
-    std::string data;
-    // navy may have evicted it, its drop callback has cleaned up already
-    if (!nvmCache_->getSlabImage(image.key, data)) {
-      continue;
-    }
-    nvmCache_->removeSlabImage(image.key);
+  struct Record {
+    std::string_view key;
+    std::string_view payload;
+    WriteHandle handle;
+    bool stale{false};
+    bool expired{false};
+  };
 
+  // Allocate every record before the image leaves navy, so that a shortage of
+  // memory keeps the image instead of dropping its items. The handles stay
+  // nascent until they are filled, so dropping them frees the memory without
+  // a destructor.
+  // A promotion that waits for a slab per record holds its image claimed
+  // for long, and reads of its keys wait on the claim. It does not wait:
+  // without memory the image stays in navy and the root backs off.
+  const bool wasPromoting = tlPromotingImage;
+  tlPromotingImage = true;
+  SCOPE_EXIT { tlPromotingImage = wasPromoting; };
+  std::vector<Record> records;
+  records.reserve(image.numItems);
+  bool allocated = true;
+  {
     SlabImageReader reader(data);
     std::string_view key;
     std::string_view payload;
     while (reader.next(key, payload)) {
-      if (superseded.count(std::string(key)) != 0) {
-        destroyRecord(key, payload);
-        rootItemsSuperseded_.fetch_add(1, std::memory_order_relaxed);
+      if (std::find(servedKeys.begin(), servedKeys.end(), key) !=
+          servedKeys.end()) {
+        // already in DRAM, or destroyed, through serveKeyFromJob()
         continue;
       }
-      auto handle = nvmCache_->createItemFromSlabImage(
-          {key.data(), key.size()}, {payload.data(), payload.size()}, rootHash);
-      if (!handle) {
-        destroyRecord(key, payload);
-        rootItemsLostOnPromote_.fetch_add(1, std::memory_order_relaxed);
-        continue;
+      Record rec{key, payload};
+      rec.stale = isStale(key);
+      if (!rec.stale) {
+        rec.handle = nvmCache_->allocateForSlabImage(
+            {key.data(), key.size()}, {payload.data(), payload.size()},
+            rootHash, rec.expired);
+        if (!rec.handle && !rec.expired) {
+          allocated = false;
+          break;
+        }
       }
-      // a copy that was inserted meanwhile is newer and wins
-      if (insertImpl(handle, AllocatorApiEvent::INSERT_FROM_NVM)) {
-        ++promoted;
-      }
+      records.push_back(std::move(rec));
     }
-    rootSlabsPromoted_.fetch_add(1, std::memory_order_relaxed);
   }
+  if (!allocated) {
+    records.clear();
+    keepImageInNavy(rootHash, image, data, servedKeys);
+    keptInNavy = true;
+    return 0;
+  }
+
+  // Every record has its memory: the image can go. It stays claimed until the
+  // items are inserted, which wakes the reads waiting for it; navy's removal
+  // callback leaves it alone.
+  SCOPE_EXIT { rootNvmIndex_.release(image.key); };
+  nvmCache_->removeSlabImage(image.key);
+
+  size_t promoted = 0;
+  for (auto& rec : records) {
+    if (rec.stale) {
+      destroyRecord(rec.key, rec.payload);
+      rootItemsSuperseded_.fetch_add(1, std::memory_order_relaxed);
+      continue;
+    }
+    if (rec.expired) {
+      destroyRecord(rec.key, rec.payload);
+      continue;
+    }
+    if (!nvmCache_->fillFromSlabImage(rec.handle, rec.payload)) {
+      // still nascent, so it goes without a destructor
+      rec.handle.reset();
+      destroyRecord(rec.key, rec.payload);
+      rootItemsLostOnPromote_.fetch_add(1, std::memory_order_relaxed);
+      continue;
+    }
+    // From here the handle holds the only copy and runs the destructor if it
+    // is dropped. A key written or removed since the allocation wins.
+    if (isStale(rec.key)) {
+      rootItemsSuperseded_.fetch_add(1, std::memory_order_relaxed);
+      continue;
+    }
+    // a copy that was inserted meanwhile is newer and wins
+    if (!insertImpl(rec.handle, AllocatorApiEvent::INSERT_FROM_NVM,
+                    /* fromSlabImage */ true)) {
+      continue;
+    }
+    // A remove records the key before it looks the key up, so a remove that
+    // missed this item is seen here. See supersedeRootKey().
+    if (isStale(rec.key)) {
+      removeImpl(HashedKey{rec.handle->getKey()}, *rec.handle,
+                 DeleteTombStoneGuard{}, /* removeFromNvm */ false,
+                 /* recordApiEvent */ false);
+      rootItemsSuperseded_.fetch_add(1, std::memory_order_relaxed);
+      continue;
+    }
+    ++promoted;
+  }
+  rootSlabsPromoted_.fetch_add(1, std::memory_order_relaxed);
   rootItemsPromoted_.fetch_add(promoted, std::memory_order_relaxed);
   return promoted;
 }
@@ -6555,7 +7714,7 @@ template <typename CacheTrait>
 typename CacheAllocator<CacheTrait>::ReadHandle
 CacheAllocator<CacheTrait>::findWithRoot(typename Item::Key key,
                                          uint64_t rootHash) {
-  auto handle = find(key);
+  auto handle = findImpl(key, AccessMode::kRead);
   if (rootHash == kNoRootHash || !rootSlabTierActive()) {
     return handle;
   }
@@ -6565,9 +7724,21 @@ CacheAllocator<CacheTrait>::findWithRoot(typename Item::Key key,
   if (!rootNvmIndex_.mayHaveImages(rootHash)) {
     return handle;
   }
-  if (!handle && rootNvmIndex_.contains(rootHash) &&
-      promoteRoot(rootHash) > 0) {
-    handle = find(key);
+  if (!handle) {
+    // promote only the images that may hold the key, or wait for the thread
+    // that is promoting one
+    bool waited = false;
+    // A key served from an image is returned as is: looking it up again
+    // could miss it if it was evicted meanwhile, and the read would report a
+    // miss for a key that is in the cache.
+    WriteHandle served;
+    const auto promotedNow =
+        promoteRootForKey(rootHash, key, waited, &served);
+    if (served) {
+      handle = std::move(served);
+    } else if (promotedNow > 0 || waited) {
+      handle = findImpl(key, AccessMode::kRead);
+    }
   }
   return handle;
 }
@@ -6576,7 +7747,7 @@ template <typename CacheTrait>
 typename CacheAllocator<CacheTrait>::WriteHandle
 CacheAllocator<CacheTrait>::findToWriteWithRoot(typename Item::Key key,
                                                 uint64_t rootHash) {
-  auto handle = findToWrite(key);
+  auto handle = findToWriteNoRoot(key);
   if (rootHash == kNoRootHash || !rootSlabTierActive()) {
     return handle;
   }
@@ -6584,9 +7755,12 @@ CacheAllocator<CacheTrait>::findToWriteWithRoot(typename Item::Key key,
   if (!rootNvmIndex_.mayHaveImages(rootHash)) {
     return handle;
   }
-  if (!handle && rootNvmIndex_.contains(rootHash) &&
-      promoteRoot(rootHash) > 0) {
-    handle = findToWrite(key);
+  if (!handle) {
+    bool waited = false;
+    WriteHandle served;
+    if (promoteRootForKey(rootHash, key, waited, &served) > 0 || waited) {
+      handle = served ? std::move(served) : findToWriteNoRoot(key);
+    }
   }
   return handle;
 }
@@ -6595,10 +7769,7 @@ template <typename CacheTrait>
 typename CacheAllocator<CacheTrait>::RemoveRes
 CacheAllocator<CacheTrait>::removeWithRoot(typename Item::Key key,
                                            uint64_t rootHash) {
-  if (rootHash != kNoRootHash && rootHotness_) {
-    rootNvmIndex_.supersede(rootHash, {key.data(), key.size()});
-  }
-  return remove(key);
+  return removeKeyImpl(key, rootHash);
 }
 
 template <typename CacheTrait>
@@ -6606,15 +7777,40 @@ size_t CacheAllocator<CacheTrait>::dropSlabImages() {
   if (!rootSlabTierActive()) {
     return 0;
   }
+  // queued rests go back to DRAM first, then everything left in navy goes
+  runPendingPromotions();
   size_t dropped = 0;
   for (const auto root : rootNvmIndex_.roots()) {
-    for (const auto& image : rootNvmIndex_.take(root)) {
-      std::string data;
-      if (!nvmCache_->getSlabImage(image.key, data)) {
+    for (const auto& image : rootNvmIndex_.peek(root)) {
+      typename NvmCacheT::SlabImageBuffer buffer;
+      // read before claiming: an image navy evicts meanwhile is destroyed
+      // there, see promoteRoot()
+      // Navy may fail a lookup for now (busy): try again a few times, since
+      // an image left here keeps its records past the drop.
+      bool notFound = false;
+      bool read = false;
+      for (int attempt = 0; attempt < 50 && !read && !notFound; ++attempt) {
+        read = nvmCache_->getSlabImage(image.key, buffer, &notFound);
+        if (!read && !notFound) {
+          /* sleep override */ std::this_thread::sleep_for(
+              std::chrono::milliseconds(10));
+        }
+      }
+      if (!read) {
+        // navy no longer has it; forget it if its eviction did not already.
+        // An image navy can not read right now stays indexed.
+        if (notFound) {
+          rootNvmIndex_.drop(image.key);
+        }
         continue;
       }
+      if (!rootNvmIndex_.claim(image.key)) {
+        continue;
+      }
+      rootNvmIndex_.release(image.key);
       nvmCache_->removeSlabImage(image.key);
-      nvmCache_->destroySlabImage(data, DestructorContext::kRemovedFromNVM);
+      nvmCache_->destroySlabImage({buffer.data.data(), buffer.data.size()},
+                                  DestructorContext::kRemovedFromNVM);
       ++dropped;
     }
   }
@@ -6634,6 +7830,12 @@ RootSlabTierStats CacheAllocator<CacheTrait>::getRootSlabTierStats() const {
   stats.itemsLostOnPromote =
       rootItemsLostOnPromote_.load(std::memory_order_relaxed);
   stats.itemsSuperseded = rootItemsSuperseded_.load(std::memory_order_relaxed);
+  stats.slabsReclaimed = rootSlabsReclaimed_.load(std::memory_order_relaxed);
+  stats.ownSlabsReleased =
+      rootOwnSlabsReleased_.load(std::memory_order_relaxed);
+  stats.slabsGranted = rootSlabsGranted_.load(std::memory_order_relaxed);
+  stats.slabRequestsFailed =
+      rootSlabRequestsFailed_.load(std::memory_order_relaxed);
   stats.imagesInNvm = rootNvmIndex_.numImages();
   return stats;
 }
@@ -6656,14 +7858,75 @@ bool CacheAllocator<CacheTrait>::coldestRootOfPool(PoolId pid,
     const auto classId = static_cast<ClassId>(i);
     for (const auto& rootSlab :
          pool.getAllocationClass(classId).getRootSlabs()) {
-      if (!found || rootHotness_->colder(rootSlab.first, root, now)) {
-        root = rootSlab.first;
+      if (rootSlabHeld(rootSlab)) {
+        continue;
+      }
+      if (!found || rootHotness_->colder(rootSlab.root, root, now)) {
+        root = rootSlab.root;
         cid = classId;
         found = true;
       }
     }
   }
   return found;
+}
+
+template <typename CacheTrait>
+void CacheAllocator<CacheTrait>::refillSlabReserve() {
+  const auto& cfg = config_.rootSlabTier;
+  const bool tier = rootSlabTierActive();
+  auto freeSlabs = [this](PoolId pid) {
+    return allocator_->getPool(pid).getUnAllocatedSlabMemory() / Slab::kSize;
+  };
+  for (const auto pid : getRegularPoolIds()) {
+    for (uint32_t i = 0; i < cfg.maxSlabsPerIteration &&
+                         freeSlabs(pid) < cfg.minFreeSlabsPerPool;
+         ++i) {
+      bool freed = false;
+      if (tier) {
+        // the coldest root that does not hold a new slab goes to navy
+        uint64_t root = kNoRootHash;
+        ClassId cid = Slab::kInvalidClassId;
+        freed = coldestRootOfPool(pid, root, cid) &&
+                demoteColdestRootSlab(pid, cid);
+      } else {
+        freed = reclaimLargestRootSlab(pid);
+      }
+      if (!freed) {
+        break;
+      }
+    }
+  }
+}
+
+template <typename CacheTrait>
+bool CacheAllocator<CacheTrait>::reclaimLargestRootSlab(PoolId pid) {
+  const auto& pool = allocator_->getPool(pid);
+  uint64_t victim = kNoRootHash;
+  ClassId victimCid = Slab::kInvalidClassId;
+  uint32_t most = 1;
+  for (size_t i = 0; i < pool.getAllocSizes().size(); ++i) {
+    const auto cid = static_cast<ClassId>(i);
+    for (const auto& rs : pool.getAllocationClass(cid).getRootSlabs()) {
+      // a root keeps its last slab of a class, and a new one for a while
+      if (rs.numSlabs > most && !rootSlabHeld(rs)) {
+        most = rs.numSlabs;
+        victim = rs.root;
+        victimCid = cid;
+      }
+    }
+  }
+  if (victim == kNoRootHash) {
+    return false;
+  }
+  const Slab* slab =
+      pool.getAllocationClass(victimCid).getRootSlabForRelease(victim);
+  if (slab == nullptr ||
+      !releaseRootSlab(pid, victimCid, victim, slab, /* toNavy */ false)) {
+    return false;
+  }
+  rootSlabsReclaimed_.fetch_add(1, std::memory_order_relaxed);
+  return true;
 }
 
 template <typename CacheTrait>
@@ -6675,20 +7938,6 @@ void CacheAllocator<CacheTrait>::moveRootSlabs() {
   auto freeSlabs = [this](PoolId pid) {
     return allocator_->getPool(pid).getUnAllocatedSlabMemory() / Slab::kSize;
   };
-
-  // keep free slabs in every pool by demoting the coldest roots
-  for (const auto pid : getRegularPoolIds()) {
-    for (uint32_t i = 0; i < cfg.maxSlabsPerIteration &&
-                         freeSlabs(pid) < cfg.minFreeSlabsPerPool;
-         ++i) {
-      uint64_t root = kNoRootHash;
-      ClassId cid = Slab::kInvalidClassId;
-      if (!coldestRootOfPool(pid, root, cid) ||
-          !demoteColdestRootSlab(pid, cid)) {
-        break;
-      }
-    }
-  }
 
   // promote the hottest roots in navy while there is room, or a colder root
   // in DRAM to give way
@@ -7020,7 +8269,23 @@ folly::IOBufQueue CacheAllocator<CacheTrait>::saveStateToIOBuf() {
 template <typename CacheTrait>
 bool CacheAllocator<CacheTrait>::stopWorkers(std::chrono::seconds timeout) {
   bool success = true;
-  success &= stopWorker("RootSlabMover", rootSlabMover_, timeout);
+  {
+    // no new requests reach the worker, and waiting allocations fail
+    std::lock_guard<std::mutex> l(rootSlabMoverStartMutex_);
+    rootSlabWorkerStopped_ = true;
+    rootSlabMoverPtr_.store(nullptr, std::memory_order_release);
+    success &= stopWorker("RootSlabMover", rootSlabMover_, timeout);
+  }
+  {
+    std::lock_guard<std::mutex> l(slabRequests_.mutex);
+    slabRequests_.queue.clear();
+    slabRequests_.pending.clear();
+  }
+  slabRequests_.served.notify_all();
+  // the rests of served images would otherwise wait for a worker that is gone
+  if (rootSlabTierActive()) {
+    runPendingPromotions();
+  }
   success &= stopPoolOptimizer(timeout);
   success &= stopPoolRebalancer(timeout);
   success &= stopPoolResizer(timeout);

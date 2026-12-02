@@ -74,6 +74,8 @@ class CacheAllocatorConfig {
   using LegacyEventTrackerSharedPtr =
       std::shared_ptr<typename CacheT::LegacyEventTracker>;
   using Item = typename CacheT::Item;
+  // root prefix hash of a key, see setRootExtractor()
+  using RootExtractor = std::function<uint64_t(folly::StringPiece)>;
 
   // Set cache name as a string
   CacheAllocatorConfig& setCacheName(const std::string&);
@@ -342,6 +344,14 @@ class CacheAllocatorConfig {
   // memory, and promoted back when one of the root's keys is read through
   // findWithRoot or the root turns hot. Requires a navy cache.
   CacheAllocatorConfig& enableRootSlabTier(RootSlabTierConfig config);
+
+  // Derives the root prefix hash of a key, see allocateWithRoot(). With an
+  // extractor, allocate(), find(), findToWrite() and remove() pass the root of
+  // the key themselves, as do the fills from navy, so the ...WithRoot
+  // variants are not needed. The extractor must be cheap and return the same
+  // root for a key every time; kNoRootHash (0) places the key in slabs that no
+  // root owns.
+  CacheAllocatorConfig& setRootExtractor(RootExtractor extractor);
 
   // Enable pool size optimizer, which automatically adjust pool sizes as
   // traffic changes or new memory added.
@@ -633,6 +643,9 @@ class CacheAllocatorConfig {
 
   // root slab tier: demote cold root slabs to navy and promote them back.
   RootSlabTierConfig rootSlabTier;
+
+  // root prefix hash of a key; see setRootExtractor()
+  RootExtractor rootExtractor;
 
   // number of slabs to be released per pool that is over the limit in each
   // iteration.
@@ -1368,6 +1381,13 @@ CacheAllocatorConfig<T>& CacheAllocatorConfig<T>::setEvictionSearchLimit(
 }
 
 template <typename T>
+CacheAllocatorConfig<T>& CacheAllocatorConfig<T>::setRootExtractor(
+    RootExtractor extractor) {
+  rootExtractor = std::move(extractor);
+  return *this;
+}
+
+template <typename T>
 CacheAllocatorConfig<T>& CacheAllocatorConfig<T>::setRootEvictionSearchLimit(
     uint32_t limit) {
   rootEvictionSearchTries = limit;
@@ -1634,6 +1654,7 @@ std::map<std::string, std::string> CacheAllocatorConfig<T>::serialize() const {
   configMap["reaperInterval"] = util::toString(reaperInterval);
   configMap["mmReconfigureInterval"] = util::toString(mmReconfigureInterval);
   configMap["evictionSearchTries"] = std::to_string(evictionSearchTries);
+  configMap["rootExtractor"] = rootExtractor ? "set" : "empty";
   configMap["rootEvictionSearchTries"] =
       std::to_string(rootEvictionSearchTries);
   configMap["evictionPredicate"] = evictionPredicate ? "set" : "empty";
