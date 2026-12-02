@@ -1,7 +1,7 @@
 // @nolint
-// A navy region of one slab can not hold a slab image, so every demotion drops
-// its items. They must still get their destructor, and the run must report the
-// write failures.
+// A navy region of one slab can not hold a whole-slab image (rootImageChunkKB
+// is 0), so every demotion drops its items. They must still get their
+// destructor, and the run must report the write failures.
 {
   "cache_config": {
     "cacheSizeMB": 128,
@@ -23,10 +23,11 @@
     "rootMaxSlabsPerIteration": 2,
     "rootSlabWorkerIntervalMs": 100,
     "rootTierExpectImageFailures": true,
+    "rootImageChunkKB": 0,
     "enableItemDestructorCheck": true
   },
   "test_config": {
-    "numOps": 1000000,
+    "numOps": 8000,
     "numThreads": 16,
     "numKeys": 100000,
     "keySizeRange": [

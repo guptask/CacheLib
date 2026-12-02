@@ -63,9 +63,11 @@ TEST(CacheConfigRootTest, TierNeedsPrefixAndNvm) {
   EXPECT_THROW(Cache<LruAllocator>{config}, std::invalid_argument);
 }
 
+// The caches below need at least one slab per allocation class, see
+// MemoryAllocator::addPool.
 TEST(CacheRootTest, RootOfIsStableAndBounded) {
   Cache<LruAllocator> cache{CacheConfig{folly::dynamic::object(
-      "cacheSizeMB", 64)("rootPrefixLen", 2)("rootCount", 8)}};
+      "cacheSizeMB", 256)("rootPrefixLen", 2)("rootCount", 8)}};
 
   // keys that share the first two bytes share a root.
   EXPECT_EQ(cache.rootOf("abXXXX"), cache.rootOf("abYYYYYY"));
@@ -79,7 +81,7 @@ TEST(CacheRootTest, RootOfIsStableAndBounded) {
 
 TEST(CacheRootTest, RootPlacementHoldsAfterRootedSets) {
   Cache<LruAllocator> cache{CacheConfig{folly::dynamic::object(
-      "cacheSizeMB", 64)("rootPrefixLen", 1)("rootCount", 4)}};
+      "cacheSizeMB", 256)("rootPrefixLen", 1)("rootCount", 4)}};
 
   for (int i = 0; i < 2000; i++) {
     auto handle = cache.allocate(0, std::to_string(i), 1024);

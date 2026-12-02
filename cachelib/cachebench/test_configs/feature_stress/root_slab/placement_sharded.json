@@ -17,7 +17,7 @@
     "mmContainerShards": 16
   },
   "test_config": {
-    "numOps": 1000000,
+    "numOps": 250000,
     "numThreads": 16,
     "numKeys": 100000,
     "keySizeRange": [

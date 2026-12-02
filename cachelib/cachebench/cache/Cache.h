@@ -579,6 +579,8 @@ Cache<Allocator>::Cache(const CacheConfig& config,
         static_cast<uint32_t>(config_.rootMinFreeSlabsPerPool);
     tier.maxSlabsPerIteration =
         static_cast<uint32_t>(config_.rootMaxSlabsPerIteration);
+    tier.imageChunkBytes =
+        static_cast<uint32_t>(config_.rootImageChunkKB * 1024);
     allocatorConfig_.enableRootSlabTier(tier);
   }
   if (config_.mmContainerShards > 1) {
@@ -1773,6 +1775,10 @@ double Cache<Allocator>::getNvmEvictionRate() const {
 template <typename Allocator>
 void Cache<Allocator>::clearCache(uint64_t errorLimit) {
   if (config_.enableRootSlabTier) {
+    // The root slab worker keeps demoting slabs to navy while it runs; one it
+    // demotes after the images are dropped would keep its items out of reach
+    // of the removes below, without a destructor. Stop the workers first.
+    cache_->stopWorkers();
     // items that only sit in a slab image can not be removed by key; dropping
     // the images runs their destructors.
     cache_->dropSlabImages();

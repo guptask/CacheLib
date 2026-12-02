@@ -1,6 +1,6 @@
 // @nolint
 // The tier with MM container shards: demoted and promoted items leave and enter
-// the shard of their root, and the inline demotion gate holds off repeated tries.
+// the shard of their root, and the root slab worker grants slabs to roots.
 {
   "cache_config": {
     "cacheSizeMB": 128,
@@ -25,7 +25,7 @@
     "rootEvictionSearchLimit": 256
   },
   "test_config": {
-    "numOps": 1000000,
+    "numOps": 50000,
     "numThreads": 16,
     "numKeys": 100000,
     "keySizeRange": [

@@ -157,6 +157,6 @@ if (BUILD_TESTS)
         ${CMAKE_CURRENT_SOURCE_DIR}/test_configs/feature_stress/root_slab/${ROOT_SLAB_CONFIG}.json
     )
     set_tests_properties(cachebench-root-slab-${ROOT_SLAB_CONFIG} PROPERTIES
-      TIMEOUT 1200 LABELS root_slab)
+      TIMEOUT 600 LABELS root_slab)
   endforeach ()
 endif()

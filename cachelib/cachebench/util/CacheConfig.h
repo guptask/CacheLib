@@ -118,6 +118,9 @@ struct CacheConfig : public JSONConfig {
   uint64_t rootSlabWorkerIntervalMs{0};
   uint64_t rootMinFreeSlabsPerPool{1};
   uint64_t rootMaxSlabsPerIteration{2};
+  // size of the navy images a demoted slab is written as, see
+  // RootSlabTierConfig::imageChunkBytes; 0 writes one image per slab
+  uint64_t rootImageChunkKB{256};
 
   // Number of MM container shards per allocation class, a power of two. The
   // items of a root share a shard, which keeps the eviction search for a root

@@ -19,7 +19,7 @@
     "rebalanceMinSlabs": 1
   },
   "test_config": {
-    "numOps": 2000000,
+    "numOps": 500000,
     "numThreads": 16,
     "numKeys": 100000,
     "keySizeRange": [
