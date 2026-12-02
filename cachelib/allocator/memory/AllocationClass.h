@@ -21,7 +21,10 @@
 #include <folly/synchronization/DistributedMutex.h>
 
 #include <atomic>
+#include <chrono>
 #include <mutex>
+#include <optional>
+#include <set>
 #include <unordered_map>
 #include <vector>
 
@@ -102,9 +105,42 @@ class AllocationClass {
   // fetch stats about this allocation class.
   ACStats getStats() const;
 
-  // @return  one slab of every root that owns slabs of this class, with the
-  //           root. Walks the roots, not the slabs.
-  std::vector<std::pair<uint64_t, Slab*>> getRootSlabs() const;
+  struct RootSlab {
+    uint64_t root;
+    // a slab of the root that is not being released; to pick one to release,
+    // see getRootSlabForRelease()
+    Slab* slab;
+    // slabs of this class the root owns, including those being released
+    uint32_t numSlabs;
+    // when the root last took a slab of this class, see nowMs()
+    uint64_t lastSlabAtMs;
+  };
+
+  // @return  one slab of every root that owns slabs of this class that are not
+  //          being released. Walks the roots, not the slabs.
+  std::vector<RootSlab> getRootSlabs() const;
+
+  // the clock of RootSlab::lastSlabAtMs, in ms
+  static uint64_t nowMs() noexcept {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+  }
+
+  // The slab of `root` that is cheapest to give up: the one with the fewest
+  // active allocations, so its release evicts the fewest items. The slab the
+  // root is carving from holds its newest items and is only picked when the
+  // root owns no other. Walks the slabs of that root only.
+  // @return  nullptr if the root owns no slab that is not being released.
+  Slab* getRootSlabForRelease(uint64_t root) const;
+
+  // Dense number of the root among the roots that own slabs of this class:
+  // the smallest one not in use when the root took its first slab, kept until
+  // it owns none. Also in the headers of its slabs (SlabHeader::getRootSlot),
+  // where the allocator reads it to pick the MM container shard of an item.
+  // @return nullopt if the root owns no slab of this class
+  std::optional<uint32_t> getRootSlot(uint64_t root) const;
 
   // returns the number of slabs this allocation class owns, in use or free.
   size_t getNumSlabs() const {
@@ -233,6 +269,18 @@ class AllocationClass {
   // acquires a new slab for this allocation class.
   // @param slab    a new slab to be added. This can NOT be nullptr.
   void addSlab(Slab* slab);
+
+  // Adds a slab and gives it to `root` as the slab it carves from, so that no
+  // other root or unrooted allocation takes it first. Used to grant a slab
+  // to a root that ran out of memory, see
+  // CacheAllocator::grantSlabToRoot().
+  // @param slab  a new slab to be added. This can NOT be nullptr.
+  // @return true if the root got it; false if the root found room meanwhile,
+  //         in which case the slab is a free slab of the class.
+  bool addSlabForRoot(Slab* slab, uint64_t root);
+
+  // @return whether `root` can allocate without a new slab
+  bool rootHasSpace(uint64_t root) const;
 
   // acquires a new slab and return an allocation right away.
   // @param slab      a new slab to be added. This can NOT be nullptr.
@@ -522,9 +570,25 @@ class AllocationClass {
     uint32_t numSlabs{0};
     // the owned slabs that are not being released.
     std::vector<Slab*> slabs;
+    // allocations handed out from the root's slabs and not freed yet. When it
+    // drops to 0, the root's slabs go back to the free slabs of the class.
+    uint64_t activeAllocs{0};
+    // dense number of the root in this class, written to its slab headers;
+    // see getRootSlot()
+    uint32_t slot{0};
+    // when the root last took a slab of this class, see nowMs(). A root holds
+    // on to new slabs for a while, see CacheAllocator::rootSlabHeld().
+    uint64_t lastSlabAtMs{0};
     // whether the root can allocate without a new slab; see rootsWithSpace_.
     bool hasSpace{false};
   };
+
+  // Root slots in use are 0..nextRootSlot_-1 except freeRootSlots_. A new
+  // root takes the smallest free one, so slots stay dense.
+  std::set<uint32_t> freeRootSlots_;
+  uint32_t nextRootSlot_{0};
+  uint32_t assignRootSlotLocked();
+  void releaseRootSlotLocked(uint32_t slot);
 
   // per-root state for roots that own slabs of this class.
   std::unordered_map<uint64_t, RootState> roots_;
@@ -556,6 +620,13 @@ class AllocationClass {
 
   // a slab whose release was aborted is back in allocatedSlabs_.
   void restoreRootSlabLocked(Slab* slab);
+
+  // A root without active allocations and without slabs being released gives
+  // all its slabs back to freeSlabs_ and its state is erased, so that a root
+  // whose items are all gone does not keep its slabs. Its freed allocations
+  // live in those slabs and go with them.
+  // @return true if the root was erased; `st` is invalid then.
+  bool reclaimIdleRootLocked(uint64_t rootHash, RootState& st);
 
   // Partition the 'freeAllocs' into two different SList depending on whether
   // they are in slab memory or outside. Does not take a lock. If access to

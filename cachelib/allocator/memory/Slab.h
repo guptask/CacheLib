@@ -146,6 +146,30 @@ struct CACHELIB_PACKED_ATTR SlabHeader {
   }
   FOLLY_DISABLE_ADDRESS_SANITIZER void setRootHash(uint64_t root) noexcept {
     rootHash = root;
+    rootActiveAllocs = 0;
+    rootSlot = 0;
+  }
+
+  // Allocations of a root-owned slab that are handed out and not freed yet.
+  // Only kept for slabs owned by a root.
+  FOLLY_DISABLE_ADDRESS_SANITIZER uint32_t getRootActiveAllocs()
+      const noexcept {
+    return rootActiveAllocs;
+  }
+  FOLLY_DISABLE_ADDRESS_SANITIZER void incRootActiveAllocs() noexcept {
+    ++rootActiveAllocs;
+  }
+  // Dense number of the owning root within its allocation class, see
+  // AllocationClass::getRootSlot(). Only valid for slabs owned by a root.
+  FOLLY_DISABLE_ADDRESS_SANITIZER uint32_t getRootSlot() const noexcept {
+    return rootSlot;
+  }
+  FOLLY_DISABLE_ADDRESS_SANITIZER void setRootSlot(uint32_t slot) noexcept {
+    rootSlot = slot;
+  }
+
+  FOLLY_DISABLE_ADDRESS_SANITIZER void decRootActiveAllocs() noexcept {
+    --rootActiveAllocs;
   }
 
   // Initialize a freshly carved or reclaimed header so it belongs to `pid`.
@@ -155,6 +179,8 @@ struct CACHELIB_PACKED_ATTR SlabHeader {
     allocSize = 0;
     flags = 0;
     rootHash = kNoRootHash;
+    rootActiveAllocs = 0;
+    rootSlot = 0;
   }
 
   // Clear pool/class/size info, e.g. when a slab is freed back to the
@@ -164,6 +190,8 @@ struct CACHELIB_PACKED_ATTR SlabHeader {
     classId = Slab::kInvalidClassId;
     allocSize = 0;
     rootHash = kNoRootHash;
+    rootActiveAllocs = 0;
+    rootSlot = 0;
   }
 
   bool isAdvised() const noexcept {
@@ -197,6 +225,8 @@ struct CACHELIB_PACKED_ATTR SlabHeader {
     classId = Slab::kInvalidClassId;
     allocSize = 0;
     rootHash = kNoRootHash;
+    rootActiveAllocs = 0;
+    rootSlot = 0;
     unSetFlag(SlabHeaderFlag::IS_MARKED_FOR_RELEASE);
   }
 
@@ -246,7 +276,7 @@ struct CACHELIB_PACKED_ATTR SlabHeader {
 
   // the allocation size of the allocation class. Useful for pointer
   // compressed pointer. the current size of this struct is 1 + 1 + 1 + 4 + 8
-  // = 15 bytes. This allocSize is accessed on every decompression of the
+  // + 4 + 4 = 23 bytes. This allocSize is accessed on every decompression of the
   // compressed pointer. If the offset of this changes, use the benchmark to
   // figure out if it moves the needle by a big margin.
   uint32_t allocSize{0};
@@ -254,6 +284,13 @@ struct CACHELIB_PACKED_ATTR SlabHeader {
   // root prefix hash of the allocations carved from this slab. Placed after
   // allocSize so the offset of the hot fields above is unchanged.
   uint64_t rootHash{kNoRootHash};
+
+  // see getRootActiveAllocs(). Lets a demotion pick the slab of a root that
+  // is cheapest to give up.
+  uint32_t rootActiveAllocs{0};
+
+  // see getRootSlot(). Picks the MM container shard of the root's items.
+  uint32_t rootSlot{0};
 };
 
 // Definition for slab based resizing and rebalancing.

@@ -364,6 +364,28 @@ void* MemoryPool::allocate(uint32_t size, uint64_t rootHash) {
   return alloc;
 }
 
+bool MemoryPool::addSlabToRoot(ClassId cid, uint64_t rootHash) {
+  auto& ac = getAllocationClassFor(cid);
+  // as in allocate(): a slab only comes from the pool while it is under its
+  // size, and is counted as soon as it is taken
+  if (allSlabsAllocated()) {
+    return false;
+  }
+  LockHolder l(lock_);
+  if (atSlabCapLocked(ac)) {
+    return false;
+  }
+  auto slab = getSlabLocked();
+  if (slab == nullptr) {
+    return false;
+  }
+  ac.addSlabForRoot(slab, rootHash);
+  if (allSlabsAllocated()) {
+    clearSlabCapsLocked();
+  }
+  return true;
+}
+
 void MemoryPool::setSlabCaps(std::vector<uint32_t> caps,
                              std::chrono::seconds maxDuration) {
   LockHolder l(lock_);

@@ -252,17 +252,254 @@ TEST_F(AllocationClassTest, RootSlabsListsOneSlabPerRootThatIsNotBeingReleased) 
 
   auto rootSlabs = ac.getRootSlabs();
   ASSERT_EQ(2u, rootSlabs.size());
-  for (const auto& [root, slab] : rootSlabs) {
-    EXPECT_EQ(root, slabAlloc->getSlabHeader(slab)->getRootHash());
+  for (const auto& rs : rootSlabs) {
+    EXPECT_EQ(rs.root, slabAlloc->getSlabHeader(rs.slab)->getRootHash());
+    EXPECT_EQ(rs.root == 1 ? 2u : 1u, rs.numSlabs);
   }
 
   // a slab on its way out is not offered, and is again when the release aborts
   auto ctx = ac.startSlabRelease(SlabReleaseMode::kResize, two);
   rootSlabs = ac.getRootSlabs();
   ASSERT_EQ(1u, rootSlabs.size());
-  EXPECT_EQ(1u, rootSlabs[0].first);
+  EXPECT_EQ(1u, rootSlabs[0].root);
   ac.abortSlabRelease(ctx);
   EXPECT_EQ(2u, ac.getRootSlabs().size());
+}
+
+TEST_F(AllocationClassTest, RootSlabForReleaseHasTheFewestLiveItems) {
+  auto slabAlloc = createSlabAllocator(100);
+  const PoolId pid = 0;
+  AllocationClass ac(0, pid, 1024, *slabAlloc);
+  for (int i = 0; i < 4; i++) {
+    ac.addSlab(slabAlloc->makeNewSlab(pid));
+  }
+  const unsigned int nPerSlab = ac.getAllocsPerSlab();
+  ASSERT_GT(nPerSlab, 20u);
+
+  // s1 and s2 full, s3 is being carved and holds 5
+  std::vector<void*> allocs;
+  for (unsigned int i = 0; i < 2 * nPerSlab + 5; i++) {
+    allocs.push_back(ac.allocate(1));
+    ASSERT_NE(nullptr, allocs.back());
+  }
+  auto slabOf = [&](size_t i) { return slabAlloc->getSlabForMemory(allocs[i]); };
+  Slab* s1 = const_cast<Slab*>(slabOf(0));
+  Slab* s2 = const_cast<Slab*>(slabOf(nPerSlab));
+  Slab* s3 = const_cast<Slab*>(slabOf(2 * nPerSlab));
+  EXPECT_EQ(5u, slabAlloc->getSlabHeader(s3)->getRootActiveAllocs());
+  EXPECT_EQ(nPerSlab, slabAlloc->getSlabHeader(s1)->getRootActiveAllocs());
+
+  // s2 keeps 3 live items: it goes before the full s1
+  for (unsigned int i = nPerSlab + 3; i < 2 * nPerSlab; i++) {
+    ac.free(allocs[i]);
+  }
+  EXPECT_EQ(3u, slabAlloc->getSlabHeader(s2)->getRootActiveAllocs());
+  EXPECT_EQ(s2, ac.getRootSlabForRelease(1));
+
+  // s1 drops to 2: it goes now. s3, with 5 and the newest items, never does
+  // while the root owns another slab.
+  for (unsigned int i = 2; i < nPerSlab; i++) {
+    ac.free(allocs[i]);
+  }
+  EXPECT_EQ(s1, ac.getRootSlabForRelease(1));
+
+  // a slab on its way out is not offered
+  auto ctx = ac.startSlabRelease(SlabReleaseMode::kResize, allocs[0]);
+  ASSERT_FALSE(ctx.isReleased());
+  EXPECT_EQ(s2, ac.getRootSlabForRelease(1));
+  ac.abortSlabRelease(ctx);
+  EXPECT_EQ(s1, ac.getRootSlabForRelease(1));
+
+  EXPECT_EQ(nullptr, ac.getRootSlabForRelease(2));
+}
+
+TEST_F(AllocationClassTest, RootsGetDenseSlotsInTheirSlabHeaders) {
+  auto slabAlloc = createSlabAllocator(100);
+  const PoolId pid = 0;
+  AllocationClass ac(0, pid, 1024, *slabAlloc);
+  for (int i = 0; i < 6; i++) {
+    ac.addSlab(slabAlloc->makeNewSlab(pid));
+  }
+
+  // roots 10, 20, 30 get slots 0, 1, 2 in the order they take a slab
+  void* a = ac.allocate(10);
+  void* b = ac.allocate(20);
+  void* c = ac.allocate(30);
+  ASSERT_NE(nullptr, a);
+  ASSERT_NE(nullptr, b);
+  ASSERT_NE(nullptr, c);
+  EXPECT_EQ(0u, ac.getRootSlot(10).value());
+  EXPECT_EQ(1u, ac.getRootSlot(20).value());
+  EXPECT_EQ(2u, ac.getRootSlot(30).value());
+  EXPECT_EQ(1u, slabAlloc->getSlabHeader(b)->getRootSlot());
+  EXPECT_FALSE(ac.getRootSlot(40).has_value());
+
+  // a root keeps its slot on every slab it owns
+  const unsigned int nPerSlab = ac.getAllocsPerSlab();
+  std::vector<void*> more;
+  for (unsigned int i = 0; i < nPerSlab; i++) {
+    more.push_back(ac.allocate(20));
+  }
+  ASSERT_NE(slabAlloc->getSlabForMemory(b),
+            slabAlloc->getSlabForMemory(more.back()));
+  EXPECT_EQ(1u, slabAlloc->getSlabHeader(more.back())->getRootSlot());
+
+  // a root that gives back its slabs frees its slot, and the next root takes
+  // the smallest free one
+  for (auto* m : more) {
+    ac.free(m);
+  }
+  ac.free(b);
+  EXPECT_FALSE(ac.getRootSlot(20).has_value());
+  ASSERT_NE(nullptr, ac.allocate(40));
+  EXPECT_EQ(1u, ac.getRootSlot(40).value());
+
+  // the last slot frees down to the highest one in use
+  ac.free(c);
+  ac.free(a);
+  ASSERT_NE(nullptr, ac.allocate(50));
+  EXPECT_EQ(0u, ac.getRootSlot(50).value());
+  ASSERT_NE(nullptr, ac.allocate(60));
+  EXPECT_EQ(2u, ac.getRootSlot(60).value());
+}
+
+TEST_F(AllocationClassTest, RootSlotsSurviveRestore) {
+  auto slabAlloc = createSlabAllocator(100);
+  const PoolId pid = 0;
+  AllocationClass ac(0, pid, 1024, *slabAlloc);
+  for (int i = 0; i < 4; i++) {
+    ac.addSlab(slabAlloc->makeNewSlab(pid));
+  }
+  void* a = ac.allocate(7);
+  void* b = ac.allocate(8);
+  void* c = ac.allocate(9);
+  ac.free(b); // slot 1 is free now
+  ASSERT_FALSE(ac.getRootSlot(8).has_value());
+
+  uint8_t buffer[SerializationBufferSize];
+  uint8_t* begin = buffer;
+  uint8_t* end = buffer + SerializationBufferSize;
+  Serializer serializer(begin, end);
+  serializer.serialize(ac.saveState());
+  Deserializer deserializer(begin, end);
+  AllocationClass ac2(
+      deserializer.deserialize<serialization::AllocationClassObject>(),
+      pid,
+      *slabAlloc);
+
+  EXPECT_EQ(0u, ac2.getRootSlot(7).value());
+  EXPECT_EQ(2u, ac2.getRootSlot(9).value());
+  // the gap is reused
+  ASSERT_NE(nullptr, ac2.allocate(11));
+  EXPECT_EQ(1u, ac2.getRootSlot(11).value());
+  ASSERT_NE(nullptr, ac2.allocate(12));
+  EXPECT_EQ(3u, ac2.getRootSlot(12).value());
+  ac2.free(a);
+  ac2.free(c);
+}
+
+TEST_F(AllocationClassTest, SlabAddedForARootGoesToThatRoot) {
+  auto slabAlloc = createSlabAllocator(100);
+  const PoolId pid = 0;
+  AllocationClass ac(0, pid, 1024, *slabAlloc);
+  ac.addSlab(slabAlloc->makeNewSlab(pid));
+  const unsigned int nPerSlab = ac.getAllocsPerSlab();
+
+  // root 1 fills the only slab
+  for (unsigned int i = 0; i < nPerSlab; i++) {
+    ASSERT_NE(nullptr, ac.allocate(1));
+  }
+  EXPECT_FALSE(ac.rootHasSpace(1));
+  ASSERT_EQ(nullptr, ac.allocate(1));
+
+  // a slab granted to root 2 is its own: root 1 and unrooted allocations can
+  // not take it
+  EXPECT_TRUE(ac.addSlabForRoot(slabAlloc->makeNewSlab(pid), 2));
+  EXPECT_TRUE(ac.rootHasSpace(2));
+  EXPECT_EQ(nullptr, ac.allocate(1));
+  EXPECT_EQ(nullptr, ac.allocate());
+  void* two = ac.allocate(2);
+  ASSERT_NE(nullptr, two);
+  EXPECT_EQ(2u, slabAlloc->getSlabHeader(two)->getRootHash());
+
+  // a grant to a root that has room meanwhile leaves a free slab for anyone
+  EXPECT_FALSE(ac.addSlabForRoot(slabAlloc->makeNewSlab(pid), 2));
+  void* none = ac.allocate();
+  ASSERT_NE(nullptr, none);
+  EXPECT_EQ(kNoRootHash, slabAlloc->getSlabHeader(none)->getRootHash());
+  // and no state is left for a root that did not exist
+  EXPECT_FALSE(ac.addSlabForRoot(slabAlloc->makeNewSlab(pid), kNoRootHash));
+}
+
+TEST_F(AllocationClassTest, IdleRootGivesBackItsSlabs) {
+  auto slabAlloc = createSlabAllocator(100);
+  const PoolId pid = 0;
+  AllocationClass ac(0, pid, 1024, *slabAlloc);
+  ac.addSlab(slabAlloc->makeNewSlab(pid));
+  ac.addSlab(slabAlloc->makeNewSlab(pid));
+  const unsigned int nPerSlab = ac.getAllocsPerSlab();
+
+  // root 1 takes both slabs.
+  std::vector<void*> allocs;
+  for (unsigned int i = 0; i < 2 * nPerSlab; i++) {
+    allocs.push_back(ac.allocate(1));
+    ASSERT_NE(nullptr, allocs.back());
+  }
+  ASSERT_EQ(nullptr, ac.allocate(2));
+
+  // while one allocation is active the root keeps both slabs.
+  for (size_t i = 1; i < allocs.size(); i++) {
+    ac.free(allocs[i]);
+  }
+  ASSERT_EQ(nullptr, ac.allocate(2));
+  ASSERT_EQ(1u, ac.getRootSlabs().size());
+  EXPECT_EQ(2u, ac.getRootSlabs()[0].numSlabs);
+
+  // the last free gives them back to the class.
+  ac.free(allocs[0]);
+  EXPECT_TRUE(ac.getRootSlabs().empty());
+  EXPECT_EQ(0u, ac.getStats().activeAllocs);
+  void* two = ac.allocate(2);
+  ASSERT_NE(nullptr, two);
+  EXPECT_EQ(2u, slabAlloc->getSlabHeader(two)->getRootHash());
+  void* none = ac.allocate();
+  ASSERT_NE(nullptr, none);
+  EXPECT_EQ(kNoRootHash, slabAlloc->getSlabHeader(none)->getRootHash());
+}
+
+TEST_F(AllocationClassTest, IdleRootIsReclaimedAfterRestore) {
+  auto slabAlloc = createSlabAllocator(100);
+  const PoolId pid = 0;
+  AllocationClass ac(0, pid, 1024, *slabAlloc);
+  ac.addSlab(slabAlloc->makeNewSlab(pid));
+
+  std::vector<void*> allocs;
+  for (int i = 0; i < 3; i++) {
+    allocs.push_back(ac.allocate(7));
+  }
+  ac.free(allocs.back());
+  allocs.pop_back();
+
+  uint8_t buffer[SerializationBufferSize];
+  uint8_t* begin = buffer;
+  uint8_t* end = buffer + SerializationBufferSize;
+  Serializer serializer(begin, end);
+  serializer.serialize(ac.saveState());
+  Deserializer deserializer(begin, end);
+  AllocationClass ac2(
+      deserializer.deserialize<serialization::AllocationClassObject>(),
+      pid,
+      *slabAlloc);
+
+  // the restored count of active allocations is exact: the root keeps its
+  // slab until the second free, and gives it up then.
+  ASSERT_EQ(nullptr, ac2.allocate(9));
+  ac2.free(allocs[0]);
+  ASSERT_EQ(nullptr, ac2.allocate(9));
+  ac2.free(allocs[1]);
+  void* nine = ac2.allocate(9);
+  ASSERT_NE(nullptr, nine);
+  EXPECT_EQ(9u, slabAlloc->getSlabHeader(nine)->getRootHash());
 }
 
 TEST_F(AllocationClassTest, RootsRunOutOfSlabs) {

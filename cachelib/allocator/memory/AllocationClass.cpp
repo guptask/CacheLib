@@ -17,6 +17,7 @@
 #include "cachelib/allocator/memory/AllocationClass.h"
 
 #include <fmt/core.h>
+#include <folly/Portability.h>
 #include <folly/Try.h>
 #include <folly/logging/xlog.h>
 
@@ -153,11 +154,61 @@ AllocationClass::AllocationClass(
     ++it->second.numSlabs;
     it->second.slabs.push_back(slab);
   }
-  for (auto& entry : roots_) {
-    refreshRootSpaceLocked(entry.second);
+  // before the per-root state below, which divides by the allocation size
+  checkState();
+
+  // no slab is being released when the state is saved, so every allocation
+  // of a root's slabs is either freed, not carved yet, or active.
+  const uint64_t perSlab = getAllocsPerSlab();
+  for (auto& [rootHash, st] : roots_) {
+    const uint64_t uncarved =
+        st.currSlab == nullptr ? 0 : perSlab - st.currOffset / allocationSize_;
+    const uint64_t total = st.slabs.size() * perSlab;
+    const uint64_t idle = st.freed.size() + uncarved;
+    if (idle > total) {
+      throw std::invalid_argument(fmt::format(
+          "Root {} has {} free allocations in {} allocations of its slabs",
+          rootHash, idle, total));
+    }
+    st.activeAllocs = total - idle;
+    if (folly::kIsDebug) {
+      // the slab headers, restored with the slabs, count the same allocations
+      uint64_t inHeaders = 0;
+      for (const auto* slab : st.slabs) {
+        inHeaders += slabAlloc_.getSlabHeader(slab)->getRootActiveAllocs();
+      }
+      XDCHECK_EQ(st.activeAllocs, inHeaders);
+    }
+    refreshRootSpaceLocked(st);
   }
 
-  checkState();
+  // The slot of a root is in the headers of its slabs, which came back with
+  // them; the MM container shards of its items depend on it.
+  std::set<uint32_t> usedSlots;
+  for (auto& [rootHash, st] : roots_) {
+    if (st.slabs.empty()) {
+      throw std::invalid_argument(
+          fmt::format("Root {} has state but no slab", rootHash));
+    }
+    st.slot = slabAlloc_.getSlabHeader(st.slabs.front())->getRootSlot();
+    for (const auto* slab : st.slabs) {
+      if (slabAlloc_.getSlabHeader(slab)->getRootSlot() != st.slot) {
+        throw std::invalid_argument(fmt::format(
+            "Slabs of root {} have different root slots", rootHash));
+      }
+    }
+    if (!usedSlots.insert(st.slot).second) {
+      throw std::invalid_argument(
+          fmt::format("Root slot {} is used by two roots", st.slot));
+    }
+  }
+  nextRootSlot_ = usedSlots.empty() ? 0 : *usedSlots.rbegin() + 1;
+  for (uint32_t slot = 0; slot < nextRootSlot_; ++slot) {
+    if (usedSlots.count(slot) == 0) {
+      freeRootSlots_.insert(slot);
+    }
+  }
+
 
   // Poison slab regions that are not allocated. Tests depend on this running
   // after checkState().
@@ -191,6 +242,10 @@ AllocationClass::AllocationClass(
 }
 
 void AllocationClass::addSlabLocked(Slab* slab) {
+  XDCHECK(std::find(freeSlabs_.begin(), freeSlabs_.end(), slab) ==
+          freeSlabs_.end());
+  XDCHECK(std::find(allocatedSlabs_.begin(), allocatedSlabs_.end(), slab) ==
+          allocatedSlabs_.end());
   canAllocate_ = true;
   auto header = slabAlloc_.getSlabHeader(slab);
   header->assignToClass(classId_, allocationSize_);
@@ -200,6 +255,46 @@ void AllocationClass::addSlabLocked(Slab* slab) {
 void AllocationClass::addSlab(Slab* slab) {
   XDCHECK_NE(nullptr, slab);
   lock_->lock_combine([this, slab]() { addSlabLocked(slab); });
+}
+
+bool AllocationClass::addSlabForRoot(Slab* slab, uint64_t root) {
+  XDCHECK_NE(nullptr, slab);
+  return lock_->lock_combine([this, slab, root]() {
+    addSlabLocked(slab);
+    if (root == kNoRootHash) {
+      return false;
+    }
+    auto it = roots_.find(root);
+    const bool created = it == roots_.end();
+    if (created) {
+      it = roots_.try_emplace(root, slabAlloc_, allocationSize_).first;
+      it->second.slot = assignRootSlotLocked();
+    }
+    auto& st = it->second;
+    if (!st.freed.empty() || canAllocateFromRootSlabLocked(st, allocationSize_)) {
+      // the root found room meanwhile: the slab stays free for anyone
+      if (created) {
+        releaseRootSlotLocked(st.slot);
+        roots_.erase(it);
+      }
+      refreshCanAllocateLocked();
+      return false;
+    }
+    // addSlabLocked() put the slab at the back of freeSlabs_, where
+    // setupRootSlabLocked() takes it from
+    XDCHECK_EQ(slab, freeSlabs_.back());
+    setupRootSlabLocked(root, st);
+    refreshRootSpaceLocked(st);
+    refreshCanAllocateLocked();
+    return true;
+  });
+}
+
+bool AllocationClass::rootHasSpace(uint64_t root) const {
+  return lock_->lock_combine([this, root]() {
+    auto it = roots_.find(root);
+    return it != roots_.end() && it->second.hasSpace;
+  });
 }
 
 void* AllocationClass::addSlabAndAllocate(Slab* slab, uint64_t rootHash) {
@@ -276,6 +371,7 @@ void* AllocationClass::allocateForRootLocked(uint64_t rootHash) {
       return nullptr;
     }
     it = roots_.try_emplace(rootHash, slabAlloc_, allocationSize_).first;
+    it->second.slot = assignRootSlotLocked();
   }
   auto& st = it->second;
 
@@ -297,6 +393,9 @@ void* AllocationClass::allocateForRootLocked(uint64_t rootHash) {
     ret = st.currSlab->memoryAtOffset(st.currOffset);
     st.currOffset += allocationSize_;
   }
+  ++st.activeAllocs;
+  XDCHECK_EQ(rootHash, slabAlloc_.getSlabHeader(ret)->getRootHash());
+  slabAlloc_.getSlabHeader(ret)->incRootActiveAllocs();
   slabAlloc_.asanUnpoisonMemoryRegion(ret, allocationSize_);
 
   refreshRootSpaceLocked(st);
@@ -326,10 +425,19 @@ void AllocationClass::setupRootSlabLocked(uint64_t rootHash, RootState& st) {
   XDCHECK(!freeSlabs_.empty());
   auto slab = freeSlabs_.back();
   freeSlabs_.pop_back();
-  slabAlloc_.getSlabHeader(slab)->setRootHash(rootHash);
+  XDCHECK(std::find(allocatedSlabs_.begin(), allocatedSlabs_.end(), slab) ==
+          allocatedSlabs_.end())
+      << "free slab is also allocated";
+  XDCHECK(std::find(freeSlabs_.begin(), freeSlabs_.end(), slab) ==
+          freeSlabs_.end())
+      << "slab is in the free list twice";
+  auto* header = slabAlloc_.getSlabHeader(slab);
+  header->setRootHash(rootHash);
+  header->setRootSlot(st.slot);
   st.currSlab = slab;
   st.currOffset = 0;
   ++st.numSlabs;
+  st.lastSlabAtMs = nowMs();
   st.slabs.push_back(slab);
   allocatedSlabs_.push_back(slab);
 }
@@ -337,8 +445,38 @@ void AllocationClass::setupRootSlabLocked(uint64_t rootHash, RootState& st) {
 void AllocationClass::restoreRootSlabLocked(Slab* slab) {
   const auto rootHash = slabAlloc_.getSlabHeader(slab)->getRootHash();
   if (rootHash != kNoRootHash) {
-    roots_.at(rootHash).slabs.push_back(slab);
+    auto& st = roots_.at(rootHash);
+    st.slabs.push_back(slab);
+    // its allocations may all have been freed while the release ran
+    reclaimIdleRootLocked(rootHash, st);
   }
+}
+
+bool AllocationClass::reclaimIdleRootLocked(uint64_t rootHash,
+                                            RootState& st) {
+  if (st.activeAllocs != 0 || st.slabs.size() != st.numSlabs) {
+    return false;
+  }
+  for (auto* slab : st.slabs) {
+    XDCHECK_EQ(0u, slabAlloc_.getSlabHeader(slab)->getRootActiveAllocs())
+        << "root " << rootHash << " is idle but its slab has live items";
+    auto it = std::find(allocatedSlabs_.begin(), allocatedSlabs_.end(), slab);
+    XDCHECK(it != allocatedSlabs_.end());
+    if (it != allocatedSlabs_.end()) {
+      *it = allocatedSlabs_.back();
+      allocatedSlabs_.pop_back();
+    }
+    slabAlloc_.getSlabHeader(slab)->setRootHash(kNoRootHash);
+    slabAlloc_.asanPoisonMemoryRegion(slab->memoryAtOffset(0), Slab::kSize);
+    freeSlabs_.push_back(slab);
+  }
+  if (st.hasSpace) {
+    --rootsWithSpace_;
+  }
+  releaseRootSlotLocked(st.slot);
+  roots_.erase(rootHash);
+  refreshCanAllocateLocked();
+  return true;
 }
 
 void AllocationClass::releaseRootSlabLocked(uint64_t rootHash) {
@@ -349,6 +487,8 @@ void AllocationClass::releaseRootSlabLocked(uint64_t rootHash) {
   auto& st = it->second;
   XDCHECK_GT(st.numSlabs, 0u);
   if (--st.numSlabs > 0) {
+    // the slab that left may have been the last one with active allocations
+    reclaimIdleRootLocked(rootHash, st);
     return;
   }
   // the last slab is gone; its freed allocations were pruned with it.
@@ -357,6 +497,7 @@ void AllocationClass::releaseRootSlabLocked(uint64_t rootHash) {
   if (st.hasSpace) {
     --rootsWithSpace_;
   }
+  releaseRootSlotLocked(st.slot);
   roots_.erase(it);
 }
 
@@ -376,6 +517,12 @@ void AllocationClass::setupCurrentSlabLocked() {
   XDCHECK(!freeSlabs_.empty());
   auto slab = freeSlabs_.back();
   freeSlabs_.pop_back();
+  XDCHECK(std::find(allocatedSlabs_.begin(), allocatedSlabs_.end(), slab) ==
+          allocatedSlabs_.end())
+      << "free slab is also allocated";
+  XDCHECK(std::find(freeSlabs_.begin(), freeSlabs_.end(), slab) ==
+          freeSlabs_.end())
+      << "slab is in the free list twice";
   currSlab_ = slab;
   currOffset_ = 0;
   allocatedSlabs_.push_back(slab);
@@ -845,7 +992,7 @@ void AllocationClass::processAllocForRelease(
 }
 
 void AllocationClass::free(void* memory) {
-  const auto* header = slabAlloc_.getSlabHeader(memory);
+  auto* header = slabAlloc_.getSlabHeader(memory);
   auto* slab = slabAlloc_.getSlabForMemory(memory);
   if (header == nullptr || header->getClassId() != classId_) {
     throw std::invalid_argument(fmt::format(
@@ -877,6 +1024,15 @@ void AllocationClass::free(void* memory) {
       }
       slabAlloc_.asanPoisonMemoryRegion(memory, allocationSize_);
       allocState[idx] = true;
+      // the slab keeps its root until the release completes
+      const auto releasingRoot = header->getRootHash();
+      if (releasingRoot != kNoRootHash) {
+        auto& st = roots_.at(releasingRoot);
+        XDCHECK_GT(st.activeAllocs, 0u);
+        --st.activeAllocs;
+        XDCHECK_GT(header->getRootActiveAllocs(), 0u);
+        header->decRootActiveAllocs();
+      }
       return;
     }
 
@@ -887,7 +1043,13 @@ void AllocationClass::free(void* memory) {
     } else {
       auto& st = roots_.at(rootHash);
       st.freed.insert(*reinterpret_cast<FreeAlloc*>(memory));
-      refreshRootSpaceLocked(st);
+      XDCHECK_GT(st.activeAllocs, 0u);
+      --st.activeAllocs;
+      XDCHECK_GT(header->getRootActiveAllocs(), 0u);
+      header->decRootActiveAllocs();
+      if (!reclaimIdleRootLocked(rootHash, st)) {
+        refreshRootSpaceLocked(st);
+      }
     }
     canAllocate_ = true;
   });
@@ -926,16 +1088,75 @@ serialization::AllocationClassObject AllocationClass::saveState() const {
   return object;
 }
 
-std::vector<std::pair<uint64_t, Slab*>> AllocationClass::getRootSlabs() const {
+std::vector<AllocationClass::RootSlab> AllocationClass::getRootSlabs() const {
   return lock_->lock_combine([this]() {
-    std::vector<std::pair<uint64_t, Slab*>> slabs;
+    std::vector<RootSlab> slabs;
     slabs.reserve(roots_.size());
     for (const auto& [rootHash, st] : roots_) {
       if (!st.slabs.empty()) {
-        slabs.emplace_back(rootHash, st.slabs.back());
+        slabs.push_back(
+            RootSlab{rootHash, st.slabs.back(), st.numSlabs, st.lastSlabAtMs});
       }
     }
     return slabs;
+  });
+}
+
+uint32_t AllocationClass::assignRootSlotLocked() {
+  if (!freeRootSlots_.empty()) {
+    const auto slot = *freeRootSlots_.begin();
+    freeRootSlots_.erase(freeRootSlots_.begin());
+    return slot;
+  }
+  return nextRootSlot_++;
+}
+
+void AllocationClass::releaseRootSlotLocked(uint32_t slot) {
+  if (slot + 1 == nextRootSlot_) {
+    // shrink past the free slots at the end, so the set stays small
+    --nextRootSlot_;
+    while (nextRootSlot_ > 0 && freeRootSlots_.erase(nextRootSlot_ - 1) > 0) {
+      --nextRootSlot_;
+    }
+    return;
+  }
+  freeRootSlots_.insert(slot);
+}
+
+std::optional<uint32_t> AllocationClass::getRootSlot(uint64_t root) const {
+  return lock_->lock_combine([this, root]() -> std::optional<uint32_t> {
+    auto it = roots_.find(root);
+    if (it == roots_.end()) {
+      return std::nullopt;
+    }
+    return it->second.slot;
+  });
+}
+
+Slab* AllocationClass::getRootSlabForRelease(uint64_t root) const {
+  return lock_->lock_combine([this, root]() -> Slab* {
+    auto it = roots_.find(root);
+    if (it == roots_.end()) {
+      return nullptr;
+    }
+    const auto& st = it->second;
+    Slab* best = nullptr;
+    uint32_t bestActive = 0;
+    for (auto* slab : st.slabs) {
+      if (slab == st.currSlab) {
+        continue;
+      }
+      const auto active = slabAlloc_.getSlabHeader(slab)->getRootActiveAllocs();
+      if (best == nullptr || active < bestActive) {
+        best = slab;
+        bestActive = active;
+      }
+    }
+    if (best == nullptr && !st.slabs.empty()) {
+      // only the slab it is carving from is left
+      best = st.slabs.front();
+    }
+    return best;
   });
 }
 

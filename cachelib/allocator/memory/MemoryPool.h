@@ -175,6 +175,12 @@ class MemoryPool {
   // @throw  std::invalid_argument if size is invalid.
   void* allocate(uint32_t size, uint64_t rootHash = kNoRootHash);
 
+  // Takes a free slab of the pool, if any, and gives it to `rootHash` in the
+  // allocation class `cid`, see AllocationClass::addSlabForRoot().
+  // @return true if a slab was added to the class, whether or not the root
+  //         still needed it; false if the pool has no free slab.
+  bool addSlabToRoot(ClassId cid, uint64_t rootHash);
+
   // Allocate a slab with zeroed memory
   //
   // @return pointer to allocation or nullptr on failure to allocate.

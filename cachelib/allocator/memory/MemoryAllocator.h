@@ -191,6 +191,12 @@ class MemoryAllocator {
   //        invalid.
   void* allocate(PoolId id, uint32_t size, uint64_t rootHash = kNoRootHash);
 
+  // Gives a free slab of the pool to `rootHash` in class `cid`, see
+  // MemoryPool::addSlabToRoot().
+  bool addSlabToRoot(PoolId id, ClassId cid, uint64_t rootHash) {
+    return memoryPoolManager_.getPoolById(id).addSlabToRoot(cid, rootHash);
+  }
+
   // @param memory  memory belonging to the slab allocator
   // @return        root prefix hash of the slab holding the memory, or
   //                kNoRootHash.
@@ -209,6 +215,20 @@ class MemoryAllocator {
   getRootHashOrNone(const void* memory) const noexcept {
     const auto* header = slabAllocator_.getSlabHeader(memory);
     return header ? header->getRootHash() : kNoRootHash;
+  }
+
+  // The root and its slot in the allocation class (see
+  // AllocationClass::getRootSlot) of the slab that holds `memory`. The root is
+  // kNoRootHash for memory without a valid header or an unowned slab.
+  FOLLY_ALWAYS_INLINE uint64_t
+  getRootHashAndSlot(const void* memory, uint32_t& slot) const noexcept {
+    const auto* header = slabAllocator_.getSlabHeader(memory);
+    if (!header) {
+      slot = 0;
+      return kNoRootHash;
+    }
+    slot = header->getRootSlot();
+    return header->getRootHash();
   }
 
   // Allocate a zeroed Slab
